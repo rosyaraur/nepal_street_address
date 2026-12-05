@@ -48,7 +48,7 @@ nepal_street_mapping/
 
 ---
 
-## How the Addressing Standard Works (v1.1 — Option A)
+## How the Addressing Standard Works (v1.1 )
 
 | Addressing Mode | Address Format Example | How to Read It |
 | :--- | :--- | :--- |
