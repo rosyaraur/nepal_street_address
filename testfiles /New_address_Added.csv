@@ -1,0 +1,39 @@
+City,Type,Street ot locality name,Property google point ,Nearest Road Point
+Dhangadhi,"Permanent, Street",Mahakali Highway E,"28.704742952670323, 80.5665449423812","28.704742952670323, 80.5665449423812"
+Dhangadhi,"Permanent, Street",Mahakali Highway E,"28.70902190411352, 80.56949266735595","28.70902190411352, 80.56949266735595"
+Dhangadhi,"Permanent, Street",Mahakali Highway E,"28.711437, 80.568583","28.711437, 80.568583"
+Dhangadhi,"Permanent, Street",Mahakali Highway N,"28.703492, 80.564749","28.703492, 80.564749"
+Dhangadhi,"Permanent, Street",Mahakali Highway N,"28.701972, 80.563044","28.701972, 80.563044"
+Dhangadhi,"Permanent, Street",National Marg E,"28.701513267165822, 80.56029580652098","28.701513267165822, 80.56029580652098"
+Dhangadhi,"Permanent, Street",National Marg E,"28.701921, 80.558161","28.701921, 80.558161"
+Dhangadhi,"Permanent, Street",National Marg E,"28.702244, 80.555659","28.702244, 80.555659"
+Dhangadhi,"Permanent, Street",Near Namadev Temple ,"28.727056, 80.579260",
+Dhangadhi,"Permanent, Street",Near Namadev Temple ,"28.726506, 80.578808",
+Dhangadhi,"Temporary, Proximity",Near Namadev Temple,"28.727049, 80.579263",
+Dhangadhi,"Temporary, Proximity",Near Namadev Temple,"28.727404, 80.579832",
+Dhangadhi,"Permanent, Street",Airport Marg E,"28.75601957076504, 80.56172360410741","28.75601957076504, 80.56172360410741"
+Dhangadhi,"Permanent, Street",Airport Marg E,"28.755463669504884, 80.5616688576962","28.755463669504884, 80.5616688576962"
+Dhangadhi,"Permanent, Street",Airport Marg E,"28.753799, 80.567633","28.753799, 80.567633"
+Dhangadhi,"Permanent, Street",Airport Marg E,"28.753597, 80.571593","28.753597, 80.571593"
+Dhangadhi,"Permanent, Street",Mahakali Highway S,"28.694157, 80.553875","28.694157, 80.553875"
+Dhangadhi,"Permanent, Street",Mahakali Highway S,"28.695396, 80.555594","28.695396, 80.555594"
+Dhangadhi,"Permanent, Street",Mahakali Highway S,"28.696481, 80.556897","28.696481, 80.556897"
+Dhangadhi,"Permanent, Street",Bhakti Rd S,"28.698979, 80.560776","28.698979, 80.560776"
+Dhangadhi,"Permanent, Street",Bhakti Rd S,"28.696771, 80.563871","28.696771, 80.563871"
+Kathmandu,"Permanent, Street",Ramshah Path N,"27.705135, 85.322875","27.705135, 85.322875"
+Kathmandu,"Permanent, Street",Ramshah Path S,"27.706674673994886, 85.32296667628468","27.706674673994886, 85.32296667628468"
+Kathmandu,"Permanent, Street",Bagbazaar E,"27.705560, 85.321471","27.705560, 85.321471"
+Kathmandu,"Permanent, Street",Bagbazaar E,"27.705480, 85.320755","27.705679, 85.320608"
+Kathmandu,"Permanent, Street",Durbar Marg E,"27.707755, 85.316636","27.707755, 85.316636"
+Kathmandu,"Permanent, Street",Kamaladi Rd,"27.707902, 85.317591","27.707902, 85.317591"
+Kathmandu,"Permanent, Street",Jamal Rd,"27.708926, 85.315464","27.708926, 85.315464"
+Kathmandu,"Permanent, Street",TU Rd,"27.678979, 85.294063","27.679742, 85.294066"
+Lalitpur,"Permanent, Street",Kantilok  Path,"27.657130, 85.322215","27.657130, 85.322215"
+Lalitpur,"Permanent, Street",Kantilok  Path,"27.65242367106197, 85.32134604027107","27.65242367106197, 85.32134604027107"
+Bharatpur,"Permanent, Street",Hospital Rd,"27.68088161869361, 84.4332044463364","27.68088161869361, 84.4332044463364"
+Bharatpur,"Permanent, Street",Hospital Rd,"27.68088161869361, 84.4332044463364","27.68088161869361, 84.4332044463364"
+Lumle,"Temporary, Proximity",Lumle village,"28.372194246727524, 83.82556265883744",
+Lumle,"Temporary, Proximity",Lumle village,"28.370889, 83.826252",
+Lumle,"Temporary, Proximity",Lumle village,"28.373142, 83.825482",
+Namchhe bazaar,"Temporary, Proximity",Namchche bazaar ,"27.80469712198706, 86.71282687387493",
+Namchhe bazaar,"Temporary, Proximity",Namchche bazaar ,"27.802534715728598, 86.71515754889107",
