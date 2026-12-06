@@ -140,10 +140,10 @@ get_col_val <- function(row_df, candidates, default = "") {
 prepare_street_registry <- function(df, custom_centers = list()) {
   names(df) <- trimws(names(df))
   df <- df[, !grepl("^Unnamed", names(df)), drop = FALSE]
-
+  
   records <- list()
   city_pts <- list()
-
+  
   for (i in seq_len(nrow(df))) {
     r <- df[i, , drop = FALSE]
     s_str <- get_col_val(r, c("ReferenceCoordinatesStart", "ReferenceCordinatesStart"))
@@ -151,7 +151,7 @@ prepare_street_registry <- function(df, custom_centers = list()) {
     s_pt <- parse_coord(s_str)
     e_pt <- if (nzchar(e_str)) parse_coord(e_str) else s_pt
     if (is.null(s_pt)) next
-
+    
     city <- get_col_val(r, c("City"))
     c_key <- tolower(trimws(city))
     if (is.null(city_pts[[c_key]])) city_pts[[c_key]] <- list()
@@ -159,17 +159,17 @@ prepare_street_registry <- function(df, custom_centers = list()) {
     if (!is.null(e_pt)) {
       city_pts[[c_key]][[length(city_pts[[c_key]]) + 1]] <- e_pt
     }
-
+    
     raw_street <- get_col_val(r, c("StreetName", "Street Name"))
     explicit_suffix <- toupper(get_col_val(r, c("StreetDirectionSuffix", "DirectionSuffix")))
     sp <- split_street_and_suffix(raw_street)
     suffix <- if (explicit_suffix %in% c("N", "S", "E", "W")) explicit_suffix else sp$suffix
     formatted_street <- format_street_display(sp$base, suffix)
-
+    
     seg_len <- if (!is.null(s_pt) && !is.null(e_pt)) round(haversine_m(s_pt, e_pt), 1) else 0.0
     travel_dir <- if (seg_len > 0) cardinal_8(initial_bearing_deg(s_pt, e_pt)) else "CENTER"
     center_override <- parse_coord(get_col_val(r, c("CityCenterCoordinates", "CityCenter")))
-
+    
     records[[length(records) + 1]] <- list(
       StreetID = get_col_val(r, c("StreetID"), sprintf("ST%03d", i)),
       City = city,
@@ -188,7 +188,7 @@ prepare_street_registry <- function(df, custom_centers = list()) {
       center_override = center_override
     )
   }
-
+  
   city_centers <- list()
   for (c_key in names(city_pts)) {
     pts <- city_pts[[c_key]]
@@ -202,7 +202,7 @@ prepare_street_registry <- function(df, custom_centers = list()) {
       city_centers[[tolower(trimws(k))]] <- pt
     }
   }
-
+  
   for (idx in seq_along(records)) {
     rec <- records[[idx]]
     c_key <- tolower(trimws(rec$City))
@@ -219,18 +219,18 @@ prepare_street_registry <- function(df, custom_centers = list()) {
     rec$city_center_pt <- c_pt
     records[[idx]] <- rec
   }
-
+  
   records
 }
 
 resolve_carriageway <- function(city, raw_street_name, nr_pt, reg_list) {
   in_sp <- split_street_and_suffix(raw_street_name)
   in_norm <- normalize_core(raw_street_name)
-
+  
   best_sr <- NULL
   best_m <- NULL
   best_score <- 1e18
-
+  
   for (sr in reg_list) {
     rs_norm <- normalize_core(sr$StreetName)
     if (sr$SegmentLength_m > 0) {
@@ -239,7 +239,7 @@ resolve_carriageway <- function(city, raw_street_name, nr_pt, reg_list) {
     } else {
       along_m <- haversine_m(sr$start_pt, nr_pt); seg_len <- 0.0; perp_m <- 0.0; side <- "R"
     }
-
+    
     name_match <- (in_norm$core == rs_norm$core) ||
       grepl(in_norm$core, rs_norm$core, fixed = TRUE) ||
       grepl(rs_norm$core, in_norm$core, fixed = TRUE)
@@ -251,14 +251,14 @@ resolve_carriageway <- function(city, raw_street_name, nr_pt, reg_list) {
         grepl("godawari", rs_norm$full, fixed = TRUE)) {
       name_match <- TRUE
     }
-
+    
     suffix_penalty <- 0.0
     if (nzchar(in_sp$suffix) && nzchar(sr$StreetDirectionSuffix) && in_sp$suffix != sr$StreetDirectionSuffix) {
       suffix_penalty <- 2500.0
     }
     city_penalty <- if (tolower(sr$City) == tolower(city)) 0.0 else 150.0
     score <- perp_m + (if (name_match) 0.0 else 5000.0) + suffix_penalty + city_penalty
-
+    
     if (score < best_score) {
       best_score <- score
       best_sr <- sr
@@ -275,10 +275,10 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
   unit_suffix <- get_col_val(r, c("UnitSuffix", "Unit", "Floor"))
   prop_str <- get_col_val(r, c("PropertyCoordinates", "Property google point"))
   nr_str <- get_col_val(r, c("NearestRoadCoordinates", "Nearest Road Point"))
-
+  
   p_pt <- parse_coord(prop_str)
   nr_pt <- if (nzchar(nr_str)) parse_coord(nr_str) else p_pt
-
+  
   if (is.null(p_pt) && is.null(nr_pt)) {
     return(data.frame(
       AddressID = address_id, City = city, Type = addr_type, StreetID = "",
@@ -293,11 +293,11 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
       stringsAsFactors = FALSE
     ))
   }
-
+  
   res <- resolve_carriageway(city, raw_st, nr_pt, reg_list)
   best_sr <- res$sr
   m <- res$metrics
-
+  
   if (m$name_match) {
     canon_street <- best_sr$StreetName
     dir_suffix <- best_sr$StreetDirectionSuffix
@@ -306,7 +306,7 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
     canon_street <- format_street_display(sp_in$base, sp_in$suffix)
     dir_suffix <- sp_in$suffix
   }
-
+  
   ref_city_dir <- best_sr$RefDirFromCityCenter
   walk_m <- if (!is.null(nr_pt) && !is.null(p_pt)) as.integer(round(haversine_m(nr_pt, p_pt))) else 0L
   walk_side <- if (walk_m >= walk_threshold_m && best_sr$SegmentLength_m > 0) {
@@ -315,7 +315,7 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
     ""
   }
   is_prox <- grepl("proximity", tolower(addr_type), fixed = TRUE) || (best_sr$SegmentLength_m == 0)
-
+  
   if (is_prox) {
     road_num <- max(1L, as.integer(round(haversine_m(best_sr$start_pt, p_pt))))
     prop_from_ref_dir <- cardinal_8(initial_bearing_deg(best_sr$start_pt, p_pt))
@@ -325,13 +325,13 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
     prop_from_ref_dir <- ""
     parity_label <- if (m$side == "L") "Left (ODD)" else "Right (EVEN)"
   }
-
+  
   offset_m <- 0L
   repeat {
     cand_num <- road_num + offset_m
     walk_part <- if (!is_prox && walk_m >= walk_threshold_m) sprintf("-%d%s", walk_m, walk_side) else ""
     unit_part <- if (nzchar(unit_suffix)) sprintf("-%s", unit_suffix) else ""
-
+    
     if (is_prox) {
       dir_tag <- if (nzchar(ref_city_dir)) sprintf("-%s", ref_city_dir) else ""
       num_token <- sprintf("%d-%s%s%s", cand_num, prop_from_ref_dir, dir_tag, unit_part)
@@ -343,20 +343,20 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
         num_token, canon_street, city, best_sr$ReferencePointStart, best_sr$ReferencePointEnd
       )
     }
-
+    
     ref_key <- if (is_prox) tolower(trimws(best_sr$ReferencePointStart)) else ""
     dir_key <- if (is_prox) tolower(prop_from_ref_dir) else ""
     key <- paste(tolower(city), tolower(canon_street), ref_key, dir_key, cand_num, walk_part, tolower(unit_part), sep = "|")
-
+    
     if (!exists(key, envir = existing_env, inherits = FALSE)) {
       assign(key, TRUE, envir = existing_env)
       break
     }
     offset_m <- offset_m + 2L
   }
-
+  
   coord_use <- if (!is.null(p_pt)) p_pt else nr_pt
-
+  
   data.frame(
     AddressID = address_id,
     City = city,
@@ -385,7 +385,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
   reg_list <- prepare_street_registry(streets_df, custom_centers = custom_centers)
   names(master_df) <- trimws(names(master_df))
   names(new_df) <- trimws(names(new_df))
-
+  
   existing_env <- new.env(hash = TRUE, parent = emptyenv())
   master_rows <- vector("list", nrow(master_df))
   for (i in seq_len(nrow(master_df))) {
@@ -394,7 +394,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
     master_rows[[i]] <- compute_single_row(r, reg_list, existing_env, aid, walk_threshold_m)
   }
   master_out <- bind_rows(master_rows)
-
+  
   batch_rows <- vector("list", nrow(new_df))
   next_idx <- nrow(master_out) + 1L
   for (i in seq_len(nrow(new_df))) {
@@ -404,7 +404,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
   }
   batch_out <- bind_rows(batch_rows)
   updated_master <- bind_rows(master_out, batch_out)
-
+  
   reg_df <- bind_rows(lapply(reg_list, function(x) {
     data.frame(
       StreetID = x$StreetID,
@@ -424,7 +424,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
       stringsAsFactors = FALSE
     )
   }))
-
+  
   list(registry = reg_df, reg_list = reg_list, master = master_out, batch = batch_out, updated = updated_master)
 }
 
@@ -432,7 +432,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
 # SHINY UI & SERVER
 # ==============================================================================
 ui <- page_sidebar(
-  title = "Universal Reference-Anchored Geo-Addressing Engine (v3.2 - Option A)",
+  title = "Universal Reference-Anchored Geo-Addressing Engine v 1.1 - R Shiny",
   theme = bs_theme(bootswatch = "flatly"),
   sidebar = sidebar(
     width = 330,
@@ -523,68 +523,68 @@ server <- function(input, output, session) {
     }
     res
   })
-
+  
   datasets <- reactive({
     s_path <- if (!is.null(input$f_streets)) input$f_streets$datapath else if (input$use_sample && file.exists("Street_References_Master.csv")) "Street_References_Master.csv" else NULL
     m_path <- if (!is.null(input$f_master)) input$f_master$datapath else if (input$use_sample && file.exists("address_master.csv")) "address_master.csv" else NULL
     b_path <- if (!is.null(input$f_batch)) input$f_batch$datapath else if (input$use_sample && file.exists("New_address_Added.csv")) "New_address_Added.csv" else NULL
-
+    
     req(s_path, m_path, b_path)
     s_df <- read.csv(s_path, stringsAsFactors = FALSE, check.names = FALSE)
     m_df <- read.csv(m_path, stringsAsFactors = FALSE, check.names = FALSE)
     b_df <- read.csv(b_path, stringsAsFactors = FALSE, check.names = FALSE)
-
+    
     assign_batch_addresses(s_df, m_df, b_df, walk_threshold_m = input$walk_thresh, custom_centers = parsed_centers())
   })
-
+  
   observeEvent(datasets(), {
     d <- datasets()
     cities <- c("All", sort(unique(d$updated$City[nzchar(d$updated$City)])))
     updateSelectInput(session, "map_city", choices = cities, selected = "All")
   })
-
+  
   output$vb_streets <- renderText({ nrow(datasets()$registry) })
   output$vb_master  <- renderText({ nrow(datasets()$master) })
   output$vb_batch   <- renderText({ nrow(datasets()$batch) })
   output$vb_total   <- renderText({ nrow(datasets()$updated) })
-
+  
   drop_coords <- function(df) df[, !(names(df) %in% c("Lat", "Lon")), drop = FALSE]
-
+  
   output$tbl_batch    <- renderDT({ datatable(drop_coords(datasets()$batch), options = list(scrollX = TRUE, pageLength = 15)) })
   output$tbl_updated  <- renderDT({ datatable(drop_coords(datasets()$updated), options = list(scrollX = TRUE, pageLength = 15)) })
   output$tbl_initial  <- renderDT({ datatable(drop_coords(datasets()$master), options = list(scrollX = TRUE, pageLength = 15)) })
   output$tbl_registry <- renderDT({ datatable(datasets()$registry, options = list(scrollX = TRUE, pageLength = 15)) })
-
+  
   output$dl_batch <- downloadHandler(
-    filename = function() "New_Addresses_Batch_Output_v3.2.csv",
+    filename = function() "New_Addresses_Batch_Output_v1.1.csv",
     content = function(file) write.csv(drop_coords(datasets()$batch), file, row.names = FALSE)
   )
   output$dl_updated <- downloadHandler(
-    filename = function() "Address_Master_Book_Updated_v3.2.csv",
+    filename = function() "Address_Master_Book_Updated_v1.1.csv",
     content = function(file) write.csv(drop_coords(datasets()$updated), file, row.names = FALSE)
   )
   output$dl_initial <- downloadHandler(
-    filename = function() "Address_Master_Book_Initial_v3.2.csv",
+    filename = function() "Address_Master_Book_Initial_v1.1.csv",
     content = function(file) write.csv(drop_coords(datasets()$master), file, row.names = FALSE)
   )
   output$dl_registry <- downloadHandler(
-    filename = function() "Street_Registry_OptionA.csv",
+    filename = function() "Street_Registry_OptionA_v1.1.csv",
     content = function(file) write.csv(datasets()$registry, file, row.names = FALSE)
   )
-
+  
   output$geo_map <- renderLeaflet({
     d <- datasets()
     pts <- d$updated[!is.na(d$updated$Lat) & !is.na(d$updated$Lon), , drop = FALSE]
     reg_list <- d$reg_list
-
+    
     if (!is.null(input$map_city) && input$map_city != "All") {
       pts <- pts[pts$City == input$map_city, , drop = FALSE]
       reg_list <- Filter(function(x) x$City == input$map_city, reg_list)
     }
-
+    
     tile_src <- input$map_tiles
     if (is.null(tile_src) || !nzchar(tile_src)) tile_src <- "OSM"
-
+    
     m <- leaflet()
     if (tile_src == "OSM") {
       m <- m %>% addTiles(
@@ -598,7 +598,7 @@ server <- function(input, output, session) {
     } else if (tile_src == "Esri.WorldImagery") {
       m <- m %>% addProviderTiles(providers$Esri.WorldImagery)
     }
-
+    
     for (sr in reg_list) {
       if (sr$SegmentLength_m > 0) {
         m <- m %>% addPolylines(
@@ -614,7 +614,7 @@ server <- function(input, output, session) {
         popup = paste0("<b>Anchor:</b> ", sr$ReferencePointStart, "<br>Street: ", sr$StreetName)
       )
     }
-
+    
     if (nrow(pts) > 0) {
       pal <- colorFactor(c("#16a085", "#c0392b", "#2980b9"), domain = unique(pts$RegistryStatus))
       m <- m %>% addCircleMarkers(
