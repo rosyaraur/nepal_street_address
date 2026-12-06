@@ -1,5 +1,6 @@
 # ==============================================================================
 # Single Address Interactive Workout Dashboard - Option A Geo-Addressing
+# (Supports Straight & Curved Multi-Vertex Street Polylines)
 # ==============================================================================
 # Required R packages (all Shinylive/webR compatible):
 #   install.packages(c("shiny", "bslib", "leaflet", "stringr"))
@@ -22,6 +23,15 @@ parse_coord <- function(val) {
   lon <- suppressWarnings(as.numeric(parts[2]))
   if (is.na(lat) || is.na(lon)) return(NULL)
   c(lat, lon)
+}
+
+parse_polyline <- function(val) {
+  if (is.null(val) || is.na(val)) return(list())
+  s <- trimws(as.character(val))
+  if (!nzchar(s)) return(list())
+  raw_pts <- strsplit(s, "[;\r\n]+")[[1]]
+  pts <- lapply(raw_pts, parse_coord)
+  Filter(Negate(is.null), pts)
 }
 
 fmt_coord <- function(pt) {
@@ -71,6 +81,42 @@ project_onto_segment <- function(p, a, b) {
   )
 }
 
+project_onto_polyline <- function(p, pts) {
+  if (is.null(p) || length(pts) < 2L) {
+    fallback <- if (length(pts) >= 1L) pts[[1]] else p
+    return(list(along_m = 0.0, seg_len = 0.0, perp_m = 0.0, side = "R", proj_pt = fallback, seg_idx = 1L))
+  }
+  
+  n_seg <- length(pts) - 1L
+  seg_lens <- numeric(n_seg)
+  for (i in seq_len(n_seg)) {
+    seg_lens[i] <- haversine_m(pts[[i]], pts[[i + 1L]])
+  }
+  cum_before <- c(0.0, cumsum(seg_lens))[seq_len(n_seg)]
+  
+  best <- list(
+    along_m = 0.0,
+    seg_len = sum(seg_lens),
+    perp_m = 1e18,
+    side = "R",
+    proj_pt = pts[[1]],
+    seg_idx = 1L
+  )
+  
+  for (i in seq_len(n_seg)) {
+    pr <- project_onto_segment(p, pts[[i]], pts[[i + 1L]])
+    if (pr$perp_m < best$perp_m) {
+      best$along_m <- cum_before[i] + pr$along_m
+      best$perp_m <- pr$perp_m
+      best$side <- pr$side
+      best$proj_pt <- pr$proj_pt
+      best$seg_idx <- i
+    }
+  }
+  
+  best
+}
+
 apply_parity <- function(dist_m, side) {
   n <- max(1L, as.integer(round(dist_m)))
   if (side == "L") {
@@ -111,7 +157,7 @@ ui <- page_fillable(
       full_screen = TRUE,
       card_header(
         class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
-        span(strong("Interactive Map Workout"), " — Click map to set active point or edit coordinates on right"),
+        span(strong("Interactive Map Workout"), " — Click map to set active point or trace curved street bends"),
         div(
           style = "min-width: 210px;",
           selectInput(
@@ -137,6 +183,7 @@ ui <- page_fillable(
             label = strong("Map Click Mode (Select which marker a map click updates):"),
             choices = c(
               "🟣 Street Start" = "start",
+              "🟡 Street Bend (Append)" = "bend",
               "🟢 Street End" = "end",
               "🔴★ Property Location" = "prop",
               "🔵★ Street Location" = "street"
@@ -148,13 +195,13 @@ ui <- page_fillable(
         leafletOutput("workout_map", height = "580px")
       )
     ),
-    # RIGHT PANEL: Reference Inputs, Toggle, Street/City, and Suggested Address
+    # RIGHT PANEL: Reference Inputs, Curve Vertices, Toggle, Street/City, and Suggested Address
     card(
       card_header(strong("Reference & Address Parameters")),
       card_body(
         style = "overflow-y: auto;",
         # Reference Section
-        h6(class = "text-uppercase text-muted fw-bold mb-2", "Reference Corridor"),
+        h6(class = "text-uppercase text-muted fw-bold mb-2", "Reference Corridor (Straight or Curved)"),
         div(
           class = "d-flex align-items-center gap-2 mb-2",
           span(style = "color:#7b1fa2; font-size: 1.3rem;", "●"),
@@ -169,7 +216,22 @@ ui <- page_fillable(
           )
         ),
         div(
-          class = "d-flex align-items-center gap-2 mb-3",
+          class = "d-flex align-items-start gap-2 mb-2",
+          span(style = "color:#f9a825; font-size: 1.3rem; margin-top: 24px;", "●"),
+          div(
+            class = "flex-grow-1",
+            textAreaInput(
+              "coord_bends",
+              "Intermediate Curve Vertices (Opt., 'lat, lon; lat, lon' in Start -> End order)",
+              value = "",
+              rows = 2,
+              placeholder = "Leave blank for straight street, or click map in 'Street Bend (Append)' mode",
+              width = "100%"
+            )
+          )
+        ),
+        div(
+          class = "d-flex align-items-center gap-2 mb-2",
           span(style = "color:#2e7d32; font-size: 1.3rem;", "●"),
           div(
             class = "flex-grow-1",
@@ -179,6 +241,14 @@ ui <- page_fillable(
               value = "27.709666308304914, 85.32207756232401",
               width = "100%"
             )
+          )
+        ),
+        div(
+          class = "mb-3",
+          actionButton(
+            "btn_clear_bends",
+            "Clear Bend Vertices",
+            class = "btn-outline-warning btn-sm"
           )
         ),
         hr(class = "my-2"),
@@ -211,7 +281,7 @@ ui <- page_fillable(
           )
         ),
         div(
-          class = "d-flex gap-2 mb-3",
+          class = "d-flex gap-2 mb-3 flex-wrap",
           actionButton(
             "btn_snap_street",
             "Auto-Snap Street Location to Corridor",
@@ -283,7 +353,7 @@ ui <- page_fillable(
 # SERVER
 # ==============================================================================
 server <- function(input, output, session) {
-  # Map click -> updates active coordinate input
+  # Map click -> updates active coordinate input or appends a curve vertex
   observeEvent(input$workout_map_click, {
     clk <- input$workout_map_click
     req(clk$lat, clk$lng)
@@ -291,6 +361,10 @@ server <- function(input, output, session) {
     target <- input$active_pin
     if (identical(target, "start")) {
       updateTextInput(session, "coord_start", value = new_str)
+    } else if (identical(target, "bend")) {
+      existing <- trimws(input$coord_bends)
+      updated <- if (nzchar(existing)) paste0(existing, ";\n", new_str) else new_str
+      updateTextAreaInput(session, "coord_bends", value = updated)
     } else if (identical(target, "end")) {
       updateTextInput(session, "coord_end", value = new_str)
     } else if (identical(target, "prop")) {
@@ -300,13 +374,19 @@ server <- function(input, output, session) {
     }
   })
   
-  # Snap blue street location onto Start -> End segment closest to Property red star
+  observeEvent(input$btn_clear_bends, {
+    updateTextAreaInput(session, "coord_bends", value = "")
+  })
+  
+  # Snap blue street location onto the curved or straight corridor closest to Property red star
   observeEvent(input$btn_snap_street, {
     s_pt <- parse_coord(input$coord_start)
     e_pt <- parse_coord(input$coord_end)
     p_pt <- parse_coord(input$coord_prop)
     req(s_pt, e_pt, p_pt)
-    proj <- project_onto_segment(p_pt, s_pt, e_pt)
+    bends <- parse_polyline(input$coord_bends)
+    corridor_pts <- c(list(s_pt), bends, list(e_pt))
+    proj <- project_onto_polyline(p_pt, corridor_pts)
     if (!is.null(proj$proj_pt)) {
       updateTextInput(session, "coord_street", value = fmt_coord(proj$proj_pt))
     }
@@ -315,6 +395,7 @@ server <- function(input, output, session) {
   # Reset to Ramshah Path example coordinates
   observeEvent(input$btn_reset_demo, {
     updateTextInput(session, "coord_start", value = "27.70784098983305, 85.32153933665951")
+    updateTextAreaInput(session, "coord_bends", value = "")
     updateTextInput(session, "coord_end", value = "27.709666308304914, 85.32207756232401")
     updateTextInput(session, "coord_prop", value = "27.709181526036744, 85.32184690049654")
     updateTextInput(session, "coord_street", value = "27.709081957767413, 85.32200955806319")
@@ -324,10 +405,11 @@ server <- function(input, output, session) {
     updateTextInput(session, "unit_suffix", value = "")
   })
   
-  # Live Option A Geo-Address calculation
+  # Live Option A Geo-Address calculation along curved or straight polyline
   calc_state <- reactive({
     s_pt <- parse_coord(input$coord_start)
     e_pt <- parse_coord(input$coord_end)
+    bends <- parse_polyline(input$coord_bends)
     p_pt <- parse_coord(input$coord_prop)
     st_pt <- parse_coord(input$coord_street)
     
@@ -335,16 +417,17 @@ server <- function(input, output, session) {
     target_prop <- if (!is.null(p_pt)) p_pt else st_pt
     
     if (is.null(s_pt) || is.null(e_pt) || is.null(anchor_road)) {
-      return(list(valid = FALSE, s_pt = s_pt, e_pt = e_pt, p_pt = p_pt, st_pt = st_pt))
+      return(list(valid = FALSE, s_pt = s_pt, e_pt = e_pt, bends = bends, p_pt = p_pt, st_pt = st_pt))
     }
     
-    proj_road <- project_onto_segment(anchor_road, s_pt, e_pt)
+    corridor_pts <- c(list(s_pt), bends, list(e_pt))
+    proj_road <- project_onto_polyline(anchor_road, corridor_pts)
     along_m <- proj_road$along_m
     seg_len <- proj_road$seg_len
     
-    # Determine Left vs Right side relative to Start -> End
+    # Determine Left vs Right side locally on the matched curve sub-segment
     auto_side <- if (!is.null(target_prop)) {
-      project_onto_segment(target_prop, s_pt, e_pt)$side
+      project_onto_polyline(target_prop, corridor_pts)$side
     } else {
       proj_road$side
     }
@@ -372,6 +455,8 @@ server <- function(input, output, session) {
       valid = TRUE,
       s_pt = s_pt,
       e_pt = e_pt,
+      bends = bends,
+      corridor_pts = corridor_pts,
       p_pt = p_pt,
       st_pt = st_pt,
       seg_len = round(seg_len, 1),
@@ -380,6 +465,8 @@ server <- function(input, output, session) {
       auto_side = auto_side,
       eff_side = eff_side,
       road_num = road_num,
+      seg_idx = proj_road$seg_idx,
+      n_segs = length(corridor_pts) - 1L,
       full_addr = full_addr
     )
   })
@@ -395,11 +482,16 @@ server <- function(input, output, session) {
     if (!st$valid) return(NULL)
     side_text <- if (st$eff_side == "L") "Left (ODD)" else "Right (EVEN)"
     auto_note <- if (input$side_override == "AUTO") "Auto-detected" else "Manual override"
+    geom_note <- if (length(st$bends) > 0L) {
+      sprintf("Curved (%d bends, seg %d/%d)", length(st$bends), st$seg_idx, st$n_segs)
+    } else {
+      "Straight (0 bends)"
+    }
     tags$div(
       class = "small text-secondary",
       tags$div(
-        strong("Corridor Length: "), paste0(st$seg_len, " m"), " | ",
-        strong("Along-Street Distance: "), paste0(st$along_m, " m"), " → ",
+        strong("Corridor Arc Length: "), paste0(st$seg_len, " m"), paste0(" [", geom_note, "] | "),
+        strong("Along-Curve Distance: "), paste0(st$along_m, " m"), " → ",
         strong("Base Number: "), st$road_num
       ),
       tags$div(
@@ -433,20 +525,21 @@ server <- function(input, output, session) {
     }
   })
   
-  # Update markers and connecting lines dynamically whenever inputs or map clicks change
+  # Update polyline, bend vertices, markers, and connecting lines dynamically
   observe({
     st <- calc_state()
     proxy <- leafletProxy("workout_map") %>% clearShapes() %>% clearMarkers()
     
-    # Corridor line (Start -> End)
+    # Multi-vertex corridor polyline (Start -> Bend 1 -> ... -> End)
     if (!is.null(st$s_pt) && !is.null(st$e_pt)) {
+      line_pts <- c(list(st$s_pt), st$bends, list(st$e_pt))
       proxy <- proxy %>% addPolylines(
-        lng = c(st$s_pt[2], st$e_pt[2]),
-        lat = c(st$s_pt[1], st$e_pt[1]),
+        lng = vapply(line_pts, function(x) x[2], numeric(1)),
+        lat = vapply(line_pts, function(x) x[1], numeric(1)),
         color = "#ffeb3b",
         weight = 4,
         opacity = 0.85,
-        popup = paste0("<b>", input$street_name, "</b><br>Length: ", st$seg_len, " m")
+        popup = paste0("<b>", input$street_name, "</b><br>Arc Length: ", st$seg_len, " m")
       )
     }
     
@@ -461,6 +554,19 @@ server <- function(input, output, session) {
         opacity = 0.95,
         popup = paste0("<b>Walk Offset:</b> ", st$walk_m, " m")
       )
+    }
+    
+    # Yellow circles: Intermediate Bend Vertices
+    if (length(st$bends) > 0L) {
+      for (idx in seq_along(st$bends)) {
+        b_pt <- st$bends[[idx]]
+        proxy <- proxy %>% addCircleMarkers(
+          lng = b_pt[2], lat = b_pt[1],
+          radius = 7, color = "#ffffff", weight = 1.5,
+          fillColor = "#f9a825", fillOpacity = 0.95,
+          popup = paste0("<b>Bend Vertex ", idx, "</b><br>", fmt_coord(b_pt))
+        )
+      }
     }
     
     # Purple circle: Street Start
