@@ -6,6 +6,10 @@
 #   - Straight & Curved Multi-Vertex Street Polylines in Batch & Single Workout
 #   - Two-way bridge: Load any Batch/Master row into Single Workout, or append
 #     Single Workout addresses directly into the Updated Master Book
+#   - Existing Master/Batch address & street corridor overlay in Single Workout
+#     with non-blocking map click pass-through and auto-zoom to active pins
+#   - Vector double-ring markers for Property & Street locations (no SVG data-URI
+#     broken-image issues in Shinylive/browsers)
 #   - Optional Street-Level Directional Suffixes (N, S, E, W) for divided highways
 #   - Auto-computed City Center & 1/2-letter RefDirFromCityCenter (N/NE/E/SE/S/SW/W/NW/C)
 #   - Proximity uniqueness scoped by (City, Street, ReferencePoint, PropDirection)
@@ -506,31 +510,14 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
   list(registry = reg_df, reg_list = reg_list, master = master_out, batch = batch_out, updated = updated_master)
 }
 
-red_star_icon <- makeIcon(
-  iconUrl = paste0(
-    "data:image/svg+xml;utf8,",
-    URLencode('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"><polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" fill="#e53935" stroke="#ffffff" stroke-width="1.5"/></svg>')
-  ),
-  iconWidth = 28, iconHeight = 28, iconAnchorX = 14, iconAnchorY = 14
-)
-
-blue_star_icon <- makeIcon(
-  iconUrl = paste0(
-    "data:image/svg+xml;utf8,",
-    URLencode('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"><polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" fill="#1e88e5" stroke="#ffffff" stroke-width="1.5"/></svg>')
-  ),
-  iconWidth = 28, iconHeight = 28, iconAnchorX = 14, iconAnchorY = 14
-)
-
 # ==============================================================================
-# SINGLE ADDRESS INTERACTIVE WORKOUT TAB (WITH BATCH BRIDGE)
+# SINGLE ADDRESS INTERACTIVE WORKOUT TAB (WITH BATCH BRIDGE & EXISTING OVERLAY)
 # ==============================================================================
 single_workout_tab <- nav_panel(
   "Single Address Workout",
   br(),
   div(
     class = "px-2",
-    # Bridge bar: Load any existing Batch / Master row into the Single Workout
     div(
       class = "bg-light p-2 rounded border mb-3 d-flex align-items-end gap-2 flex-wrap",
       div(
@@ -547,6 +534,11 @@ single_workout_tab <- nav_panel(
         "btn_load_bridge_row",
         "Load Selected Row into Workout",
         class = "btn-outline-dark btn-sm mb-2"
+      ),
+      actionButton(
+        "sw_btn_zoom_active",
+        "Zoom to Active Pins",
+        class = "btn-outline-primary btn-sm mb-2"
       )
     ),
     layout_columns(
@@ -555,7 +547,7 @@ single_workout_tab <- nav_panel(
         full_screen = TRUE,
         card_header(
           class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
-          span(strong("Interactive Map Workout"), " — Click map to place active point or trace curved street bends"),
+          span(strong("Interactive Map Workout"), " — Existing addresses shown in teal; click map to place active pin"),
           div(
             style = "min-width: 210px;",
             selectInput(
@@ -575,7 +567,7 @@ single_workout_tab <- nav_panel(
         card_body(
           padding = "8px",
           div(
-            class = "bg-light p-2 rounded mb-2 border",
+            class = "bg-light p-2 rounded mb-2 border d-flex justify-content-between align-items-center flex-wrap gap-2",
             radioButtons(
               "sw_active_pin",
               label = strong("Map Click Mode:"),
@@ -583,11 +575,16 @@ single_workout_tab <- nav_panel(
                 "🟣 Street Start" = "start",
                 "🟡 Street Bend (Append)" = "bend",
                 "🟢 Street End" = "end",
-                "🔴★ Property Location" = "prop",
-                "🔵★ Street Location" = "street"
+                "🔴 Property Location" = "prop",
+                "🔵 Street Location" = "street"
               ),
               selected = "prop",
               inline = TRUE
+            ),
+            checkboxInput(
+              "sw_show_existing",
+              strong("Show Existing Addresses & Streets (Teal)"),
+              value = TRUE
             )
           ),
           leafletOutput("sw_map", height = "560px")
@@ -637,7 +634,7 @@ single_workout_tab <- nav_panel(
           h6(class = "text-uppercase text-muted fw-bold mb-2", "Target Property & Proximal Street"),
           div(
             class = "d-flex align-items-center gap-2 mb-2",
-            span(style = "color:#e53935; font-size: 1.3rem;", "★"),
+            span(style = "color:#e53935; font-size: 1.3rem;", "◉"),
             div(
               class = "flex-grow-1",
               textInput("sw_coord_prop", "Property Location (lat, lon)", value = "27.709181526036744, 85.32184690049654", width = "100%")
@@ -645,7 +642,7 @@ single_workout_tab <- nav_panel(
           ),
           div(
             class = "d-flex align-items-center gap-2 mb-2",
-            span(style = "color:#1e88e5; font-size: 1.3rem;", "★"),
+            span(style = "color:#1e88e5; font-size: 1.3rem;", "◉"),
             div(
               class = "flex-grow-1",
               textInput("sw_coord_street", "Street Location / Proximal Road Point (lat, lon)", value = "27.709081957767413, 85.32200955806319", width = "100%")
@@ -716,7 +713,7 @@ instructions_tab <- nav_panel(
       ),
       tags$li(
         tags$strong("Single Address Workout + Bridge: "),
-        "Use ", tags$strong("Single Address Workout"), " to click points or trace curved street bend vertices directly on the map, inspect any existing row from the batch/master table, or append newly verified addresses into the ",
+        "Use ", tags$strong("Single Address Workout"), " to click points or trace curved street bend vertices directly on the map over existing teal address points, inspect any existing row from the batch/master table, or append newly verified addresses into the ",
         tags$strong("Updated Master Book"), "."
       ),
       tags$li(
@@ -1009,6 +1006,26 @@ server <- function(input, output, session) {
   )
   
   # --- Single Address Workout Bridge & Map Logic ---
+  zoom_to_sw_pins <- function(st) {
+    pts <- Filter(Negate(is.null), c(list(st$s_pt, st$e_pt, st$p_pt, st$st_pt), st$bends))
+    if (length(pts) == 0L) return()
+    lats <- vapply(pts, function(x) x[1], numeric(1))
+    lons <- vapply(pts, function(x) x[2], numeric(1))
+    if (length(pts) == 1L || (diff(range(lats)) < 1e-6 && diff(range(lons)) < 1e-6)) {
+      leafletProxy("sw_map") %>% setView(lng = lons[1], lat = lats[1], zoom = 18)
+    } else {
+      leafletProxy("sw_map") %>% fitBounds(
+        lng1 = min(lons), lat1 = min(lats),
+        lng2 = max(lons), lat2 = max(lats),
+        options = list(padding = c(40, 40))
+      )
+    }
+  }
+  
+  observeEvent(input$sw_btn_zoom_active, {
+    zoom_to_sw_pins(sw_state())
+  })
+  
   observeEvent(input$btn_load_bridge_row, {
     sel <- input$bridge_row_select
     if (is.null(sel) || identical(sel, "__DEMO__")) {
@@ -1019,35 +1036,38 @@ server <- function(input, output, session) {
       updateTextInput(session, "sw_coord_street", value = "27.709081957767413, 85.32200955806319")
       updateTextInput(session, "sw_street_name", value = "Ramshah Path")
       updateTextInput(session, "sw_city_name", value = "Kathmandu")
-      return()
+    } else {
+      idx <- suppressWarnings(as.integer(sub("^ROW_", "", sel)))
+      d <- active_datasets()
+      req(!is.na(idx), idx >= 1L, idx <= nrow(d$updated))
+      row_df <- d$updated[idx, , drop = FALSE]
+      
+      reg_match <- NULL
+      if ("StreetID" %in% names(row_df) && nzchar(row_df$StreetID[1])) {
+        hits <- Filter(function(x) identical(x$StreetID, row_df$StreetID[1]), d$reg_list)
+        if (length(hits) > 0L) reg_match <- hits[[1]]
+      }
+      if (!is.null(reg_match)) {
+        updateTextInput(session, "sw_coord_start", value = reg_match$ReferenceCoordinatesStart)
+        updateTextAreaInput(session, "sw_coord_bends", value = reg_match$RoadVertices)
+        updateTextInput(session, "sw_coord_end", value = reg_match$ReferenceCoordinatesEnd)
+      }
+      if ("PropertyCoordinates" %in% names(row_df) && nzchar(row_df$PropertyCoordinates[1])) {
+        updateTextInput(session, "sw_coord_prop", value = row_df$PropertyCoordinates[1])
+      }
+      if ("NearestRoadCoordinates" %in% names(row_df) && nzchar(row_df$NearestRoadCoordinates[1])) {
+        updateTextInput(session, "sw_coord_street", value = row_df$NearestRoadCoordinates[1])
+      }
+      if ("StreetName" %in% names(row_df) && nzchar(row_df$StreetName[1])) {
+        updateTextInput(session, "sw_street_name", value = row_df$StreetName[1])
+      }
+      if ("City" %in% names(row_df) && nzchar(row_df$City[1])) {
+        updateTextInput(session, "sw_city_name", value = row_df$City[1])
+      }
     }
-    idx <- suppressWarnings(as.integer(sub("^ROW_", "", sel)))
-    d <- active_datasets()
-    req(!is.na(idx), idx >= 1L, idx <= nrow(d$updated))
-    row_df <- d$updated[idx, , drop = FALSE]
-    
-    reg_match <- NULL
-    if ("StreetID" %in% names(row_df) && nzchar(row_df$StreetID[1])) {
-      hits <- Filter(function(x) identical(x$StreetID, row_df$StreetID[1]), d$reg_list)
-      if (length(hits) > 0L) reg_match <- hits[[1]]
-    }
-    if (!is.null(reg_match)) {
-      updateTextInput(session, "sw_coord_start", value = reg_match$ReferenceCoordinatesStart)
-      updateTextAreaInput(session, "sw_coord_bends", value = reg_match$RoadVertices)
-      updateTextInput(session, "sw_coord_end", value = reg_match$ReferenceCoordinatesEnd)
-    }
-    if ("PropertyCoordinates" %in% names(row_df) && nzchar(row_df$PropertyCoordinates[1])) {
-      updateTextInput(session, "sw_coord_prop", value = row_df$PropertyCoordinates[1])
-    }
-    if ("NearestRoadCoordinates" %in% names(row_df) && nzchar(row_df$NearestRoadCoordinates[1])) {
-      updateTextInput(session, "sw_coord_street", value = row_df$NearestRoadCoordinates[1])
-    }
-    if ("StreetName" %in% names(row_df) && nzchar(row_df$StreetName[1])) {
-      updateTextInput(session, "sw_street_name", value = row_df$StreetName[1])
-    }
-    if ("City" %in% names(row_df) && nzchar(row_df$City[1])) {
-      updateTextInput(session, "sw_city_name", value = row_df$City[1])
-    }
+    session$onFlushed(function() {
+      zoom_to_sw_pins(isolate(sw_state()))
+    }, once = TRUE)
   })
   
   observeEvent(input$sw_map_click, {
@@ -1203,7 +1223,7 @@ server <- function(input, output, session) {
       ),
       tags$div(
         strong("Active Side: "), side_text, paste0(" (", auto_note, ") | "),
-        strong("Walk Offset (Blue * -> Red *): "), paste0(st$walk_m, " m")
+        strong("Walk Offset (Blue -> Red): "), paste0(st$walk_m, " m")
       )
     )
   })
@@ -1227,17 +1247,67 @@ server <- function(input, output, session) {
     }
   })
   
+  # Layer 1: Existing Master/Batch Addresses & Registered Corridors (non-blocking clicks)
+  observe({
+    proxy <- leafletProxy("sw_map") %>% clearGroup("existing_context")
+    if (!isTRUE(input$sw_show_existing)) return()
+    
+    d <- tryCatch(active_datasets(), error = function(e) NULL)
+    if (is.null(d)) return()
+    
+    if (length(d$reg_list) > 0L) {
+      for (sr in d$reg_list) {
+        if (sr$SegmentLength_m > 0 && length(sr$poly_pts) >= 2L) {
+          proxy <- proxy %>% addPolylines(
+            lng = vapply(sr$poly_pts, function(x) x[2], numeric(1)),
+            lat = vapply(sr$poly_pts, function(x) x[1], numeric(1)),
+            group = "existing_context",
+            color = "#00acc1",
+            weight = 2.5,
+            dashArray = "4,4",
+            opacity = 0.65,
+            options = pathOptions(interactive = FALSE)
+          )
+        }
+      }
+    }
+    
+    pts <- d$updated[!is.na(d$updated$Lat) & !is.na(d$updated$Lon), , drop = FALSE]
+    if (nrow(pts) > 0L) {
+      proxy <- proxy %>% addCircleMarkers(
+        data = pts,
+        lng = ~Lon,
+        lat = ~Lat,
+        group = "existing_context",
+        radius = 6,
+        color = "#ffffff",
+        weight = 1.5,
+        fillColor = "#00bfa5",
+        fillOpacity = 0.85,
+        options = pathOptions(interactive = FALSE),
+        label = ~paste0(AddressID, ": ", GeneratedAddress),
+        labelOptions = labelOptions(
+          noHide = FALSE,
+          direction = "top",
+          textsize = "11px"
+        )
+      )
+    }
+  })
+  
+  # Layer 2: Active Workout Corridor, Bend Vertices & Property/Street Markers
   observe({
     st <- sw_state()
-    proxy <- leafletProxy("sw_map") %>% clearShapes() %>% clearMarkers()
+    proxy <- leafletProxy("sw_map") %>% clearGroup("active_workout")
     
     if (!is.null(st$s_pt) && !is.null(st$e_pt)) {
       line_pts <- c(list(st$s_pt), st$bends, list(st$e_pt))
       proxy <- proxy %>% addPolylines(
         lng = vapply(line_pts, function(x) x[2], numeric(1)),
         lat = vapply(line_pts, function(x) x[1], numeric(1)),
-        color = "#ffeb3b", weight = 4, opacity = 0.85,
-        popup = paste0("<b>", input$sw_street_name, "</b><br>Arc Length: ", st$seg_len, " m")
+        group = "active_workout",
+        color = "#ffeb3b", weight = 4, opacity = 0.9,
+        options = pathOptions(interactive = FALSE)
       )
     }
     
@@ -1245,8 +1315,9 @@ server <- function(input, output, session) {
       proxy <- proxy %>% addPolylines(
         lng = c(st$st_pt[2], st$p_pt[2]),
         lat = c(st$st_pt[1], st$p_pt[1]),
+        group = "active_workout",
         color = "#ff5252", weight = 3, dashArray = "5,5", opacity = 0.95,
-        popup = paste0("<b>Walk Offset:</b> ", st$walk_m, " m")
+        options = pathOptions(interactive = FALSE)
       )
     }
     
@@ -1255,6 +1326,7 @@ server <- function(input, output, session) {
         b_pt <- st$bends[[idx]]
         proxy <- proxy %>% addCircleMarkers(
           lng = b_pt[2], lat = b_pt[1],
+          group = "active_workout",
           radius = 7, color = "#ffffff", weight = 1.5,
           fillColor = "#f9a825", fillOpacity = 0.95,
           popup = paste0("<b>Bend Vertex ", idx, "</b><br>", fmt_coord(b_pt))
@@ -1265,6 +1337,7 @@ server <- function(input, output, session) {
     if (!is.null(st$s_pt)) {
       proxy <- proxy %>% addCircleMarkers(
         lng = st$s_pt[2], lat = st$s_pt[1],
+        group = "active_workout",
         radius = 10, color = "#ffffff", weight = 2,
         fillColor = "#7b1fa2", fillOpacity = 0.95,
         popup = paste0("<b>Street Start</b><br>", fmt_coord(st$s_pt))
@@ -1274,6 +1347,7 @@ server <- function(input, output, session) {
     if (!is.null(st$e_pt)) {
       proxy <- proxy %>% addCircleMarkers(
         lng = st$e_pt[2], lat = st$e_pt[1],
+        group = "active_workout",
         radius = 10, color = "#ffffff", weight = 2,
         fillColor = "#2e7d32", fillOpacity = 0.95,
         popup = paste0("<b>Street End</b><br>", fmt_coord(st$e_pt))
@@ -1281,11 +1355,39 @@ server <- function(input, output, session) {
     }
     
     if (!is.null(st$p_pt)) {
-      proxy <- proxy %>% addMarkers(lng = st$p_pt[2], lat = st$p_pt[1], icon = red_star_icon, popup = paste0("<b>Property Location</b><br>", fmt_coord(st$p_pt)))
+      proxy <- proxy %>%
+        addCircleMarkers(
+          lng = st$p_pt[2], lat = st$p_pt[1],
+          group = "active_workout",
+          radius = 12, color = "#e53935", weight = 3,
+          fillColor = "#ff1744", fillOpacity = 0.35,
+          options = pathOptions(interactive = FALSE)
+        ) %>%
+        addCircleMarkers(
+          lng = st$p_pt[2], lat = st$p_pt[1],
+          group = "active_workout",
+          radius = 6, color = "#ffffff", weight = 2,
+          fillColor = "#e53935", fillOpacity = 1.0,
+          popup = paste0("<b>Property Location</b><br>", fmt_coord(st$p_pt))
+        )
     }
     
     if (!is.null(st$st_pt)) {
-      proxy <- proxy %>% addMarkers(lng = st$st_pt[2], lat = st$st_pt[1], icon = blue_star_icon, popup = paste0("<b>Street Location</b><br>", fmt_coord(st$st_pt)))
+      proxy <- proxy %>%
+        addCircleMarkers(
+          lng = st$st_pt[2], lat = st$st_pt[1],
+          group = "active_workout",
+          radius = 12, color = "#1e88e5", weight = 3,
+          fillColor = "#2979ff", fillOpacity = 0.35,
+          options = pathOptions(interactive = FALSE)
+        ) %>%
+        addCircleMarkers(
+          lng = st$st_pt[2], lat = st$st_pt[1],
+          group = "active_workout",
+          radius = 6, color = "#ffffff", weight = 2,
+          fillColor = "#1e88e5", fillOpacity = 1.0,
+          popup = paste0("<b>Street Location</b><br>", fmt_coord(st$st_pt))
+        )
     }
   })
   
