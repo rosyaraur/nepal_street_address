@@ -9,6 +9,7 @@
 #   - +2m parity-preserving collision resolution across Master + Batch records
 #   - Built-in sample loader + custom CSV upload + interactive Leaflet map + CSV exports
 #   - Built-in Instructions & Schema tab documenting app usage and CSV requirements
+#   - Interactive Visualization tab for street start/end, property & proximal road points
 #
 # Required R packages:
 #   install.packages(c("shiny", "bslib", "DT", "leaflet", "dplyr", "stringr"))
@@ -291,6 +292,7 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
       GeneratedAddress = "INVALID_OR_MISSING_COORDINATES",
       RegistryStatus = "SKIPPED_NO_COORDS",
       Lat = NA_real_, Lon = NA_real_,
+      NrLat = NA_real_, NrLon = NA_real_,
       stringsAsFactors = FALSE
     ))
   }
@@ -378,6 +380,8 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
     RegistryStatus = if (offset_m == 0L) "UNIQUE" else sprintf("OFFSET_+%dm", offset_m),
     Lat = coord_use[1],
     Lon = coord_use[2],
+    NrLat = if (!is.null(nr_pt)) nr_pt[1] else NA_real_,
+    NrLon = if (!is.null(nr_pt)) nr_pt[2] else NA_real_,
     stringsAsFactors = FALSE
   )
 }
@@ -430,8 +434,6 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
 }
 
 # ==============================================================================
-# INSTRUCTIONS & SCHEMA TAB CONTENT
-# ==============================================================================
 # INSTRUCTIONS & SCHEMA TAB CONTENT (Plain Text / No Cards)
 # ==============================================================================
 instructions_tab <- nav_panel(
@@ -461,9 +463,9 @@ instructions_tab <- nav_panel(
         ", and click the download buttons to save results."
       ),
       tags$li(
-        tags$strong("Explore the Interactive Map: "),
-        "Open ", tags$strong("Interactive Map View"), ", filter by ", tags$strong("City / Locality"),
-        ", switch base map tiles, and click corridor lines, anchor pins, or address markers for details."
+        tags$strong("Explore the Interactive Map & Visualization: "),
+        "Open ", tags$strong("Interactive Map View"), " or ", tags$strong("Visualization"),
+        ", filter by city, street, or address, switch base map tiles, and click corridor lines, anchor pins, or address markers for details."
       )
     ),
     hr(),
@@ -568,6 +570,74 @@ instructions_tab <- nav_panel(
     )
   )
 )
+
+# ==============================================================================
+# VISUALIZATION TAB CONTENT (Street Start/End, Property & Proximal Road Point)
+# ==============================================================================
+viz_tab <- nav_panel(
+  "Visualization",
+  br(),
+  div(
+    class = "px-2",
+    fluidRow(
+      column(
+        4,
+        selectInput("viz_city", "1. Select City / Locality:", choices = c("All"), selected = "All")
+      ),
+      column(
+        4,
+        selectInput("viz_street", "2. Select Street / Corridor:", choices = c("All"), selected = "All")
+      ),
+      column(
+        4,
+        selectInput(
+          "viz_layer_mode",
+          "3. Layers to Display:",
+          choices = c(
+            "All Points & Lines" = "all",
+            "Street Start & End Only" = "street_only",
+            "Property & Proximal Road Only" = "addr_only"
+          ),
+          selected = "all"
+        )
+      )
+    ),
+    fluidRow(
+      column(
+        6,
+        selectInput("viz_address", "4. Highlight Specific Address (Optional):", choices = c("All in Selection"), selected = "All in Selection")
+      ),
+      column(
+        6,
+        selectInput(
+          "viz_tiles",
+          "5. Base Map Tiles:",
+          choices = c(
+            "OpenStreetMap (Default)" = "OSM",
+            "CartoDB Positron (Light)" = "CartoDB.Positron",
+            "Esri World Street Map" = "Esri.WorldStreetMap",
+            "Esri Satellite Imagery" = "Esri.WorldImagery"
+          ),
+          selected = "OSM"
+        )
+      )
+    ),
+    p(
+      tags$strong("Legend: "),
+      tags$span(style = "color:#d35400; font-weight:bold;", "● Street Start"), " | ",
+      tags$span(style = "color:#8e44ad; font-weight:bold;", "● Street End"), " | ",
+      tags$span(style = "color:#2c3e50; font-weight:bold;", "— Street Segment"), " | ",
+      tags$span(style = "color:#16a085; font-weight:bold;", "● Property Coordinate"), " | ",
+      tags$span(style = "color:#c0392b; font-weight:bold;", "● Proximal Street Coordinate"), " | ",
+      tags$span(style = "color:#e67e22; font-weight:bold;", "-- Walk / Proximity Link")
+    ),
+    leafletOutput("viz_map", height = "620px"),
+    br(),
+    h5("Selected Coordinates Summary"),
+    DTOutput("tbl_viz_coords")
+  )
+)
+
 # ==============================================================================
 # SHINY UI & SERVER
 # ==============================================================================
@@ -645,6 +715,7 @@ Kathmandu = 27.7050, 85.3180"
       ),
       leafletOutput("geo_map", height = "600px")
     ),
+    viz_tab,
     instructions_tab
   )
 )
@@ -682,6 +753,38 @@ server <- function(input, output, session) {
     d <- datasets()
     cities <- c("All", sort(unique(d$updated$City[nzchar(d$updated$City)])))
     updateSelectInput(session, "map_city", choices = cities, selected = "All")
+    updateSelectInput(session, "viz_city", choices = cities, selected = "All")
+    
+    streets <- c("All", sort(unique(c(d$registry$StreetName, d$updated$StreetName))))
+    streets <- streets[nzchar(streets)]
+    updateSelectInput(session, "viz_street", choices = streets, selected = "All")
+  })
+  
+  observeEvent(list(datasets(), input$viz_city), {
+    d <- datasets()
+    sub_df <- d$updated
+    reg_df <- d$registry
+    if (!is.null(input$viz_city) && input$viz_city != "All") {
+      sub_df <- sub_df[sub_df$City == input$viz_city, , drop = FALSE]
+      reg_df <- reg_df[reg_df$City == input$viz_city, , drop = FALSE]
+    }
+    streets <- c("All", sort(unique(c(reg_df$StreetName, sub_df$StreetName))))
+    streets <- streets[nzchar(streets)]
+    cur_st <- if (!is.null(input$viz_street) && input$viz_street %in% streets) input$viz_street else "All"
+    updateSelectInput(session, "viz_street", choices = streets, selected = cur_st)
+  })
+  
+  observeEvent(list(datasets(), input$viz_city, input$viz_street), {
+    d <- datasets()
+    sub_df <- d$updated
+    if (!is.null(input$viz_city) && input$viz_city != "All") {
+      sub_df <- sub_df[sub_df$City == input$viz_city, , drop = FALSE]
+    }
+    if (!is.null(input$viz_street) && input$viz_street != "All") {
+      sub_df <- sub_df[sub_df$StreetName == input$viz_street, , drop = FALSE]
+    }
+    addr_choices <- c("All in Selection", paste0(sub_df$AddressID, " — ", sub_df$GeneratedAddress))
+    updateSelectInput(session, "viz_address", choices = addr_choices, selected = "All in Selection")
   })
   
   output$vb_streets <- renderText({ nrow(datasets()$registry) })
@@ -689,7 +792,7 @@ server <- function(input, output, session) {
   output$vb_batch   <- renderText({ nrow(datasets()$batch) })
   output$vb_total   <- renderText({ nrow(datasets()$updated) })
   
-  drop_coords <- function(df) df[, !(names(df) %in% c("Lat", "Lon")), drop = FALSE]
+  drop_coords <- function(df) df[, !(names(df) %in% c("Lat", "Lon", "NrLat", "NrLon")), drop = FALSE]
   
   output$tbl_batch    <- renderDT({ datatable(drop_coords(datasets()$batch), options = list(scrollX = TRUE, pageLength = 15)) })
   output$tbl_updated  <- renderDT({ datatable(drop_coords(datasets()$updated), options = list(scrollX = TRUE, pageLength = 15)) })
@@ -712,6 +815,158 @@ server <- function(input, output, session) {
     filename = function() "Street_Registry_OptionA_v1.1.csv",
     content = function(file) write.csv(datasets()$registry, file, row.names = FALSE)
   )
+  
+  viz_filtered <- reactive({
+    d <- datasets()
+    reg_list <- d$reg_list
+    pts <- d$updated
+    
+    if (!is.null(input$viz_city) && input$viz_city != "All") {
+      reg_list <- Filter(function(x) x$City == input$viz_city, reg_list)
+      pts <- pts[pts$City == input$viz_city, , drop = FALSE]
+    }
+    if (!is.null(input$viz_street) && input$viz_street != "All") {
+      reg_list <- Filter(function(x) x$StreetName == input$viz_street, reg_list)
+      pts <- pts[pts$StreetName == input$viz_street, , drop = FALSE]
+    }
+    if (!is.null(input$viz_address) && input$viz_address != "All in Selection") {
+      selected_id <- trimws(strsplit(input$viz_address, " — ", fixed = TRUE)[[1]][1])
+      pts <- pts[pts$AddressID == selected_id, , drop = FALSE]
+    }
+    list(reg_list = reg_list, pts = pts)
+  })
+  
+  output$viz_map <- renderLeaflet({
+    vf <- viz_filtered()
+    reg_list <- vf$reg_list
+    pts <- vf$pts
+    mode <- if (is.null(input$viz_layer_mode)) "all" else input$viz_layer_mode
+    
+    tile_src <- input$viz_tiles
+    if (is.null(tile_src) || !nzchar(tile_src)) tile_src <- "OSM"
+    
+    m <- leaflet()
+    if (tile_src == "OSM") {
+      m <- m %>% addTiles(
+        urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attribution = "&copy; OpenStreetMap contributors"
+      )
+    } else if (tile_src == "CartoDB.Positron") {
+      m <- m %>% addProviderTiles(providers$CartoDB.Positron)
+    } else if (tile_src == "Esri.WorldStreetMap") {
+      m <- m %>% addProviderTiles(providers$Esri.WorldStreetMap)
+    } else if (tile_src == "Esri.WorldImagery") {
+      m <- m %>% addProviderTiles(providers$Esri.WorldImagery)
+    }
+    
+    if (mode %in% c("all", "street_only") && length(reg_list) > 0) {
+      for (sr in reg_list) {
+        if (sr$SegmentLength_m > 0 && !is.null(sr$end_pt)) {
+          m <- m %>% addPolylines(
+            lng = c(sr$start_pt[2], sr$end_pt[2]),
+            lat = c(sr$start_pt[1], sr$end_pt[1]),
+            color = "#2c3e50", weight = 4, opacity = 0.85,
+            popup = paste0(
+              "<b>Street:</b> ", sr$StreetName, " (", sr$StreetID, ")<br>",
+              "<b>Start:</b> ", sr$ReferencePointStart, " (", sr$ReferenceCoordinatesStart, ")<br>",
+              "<b>End:</b> ", sr$ReferencePointEnd, " (", sr$ReferenceCoordinatesEnd, ")<br>",
+              "<b>Length:</b> ", sr$SegmentLength_m, " m"
+            )
+          )
+          m <- m %>% addCircleMarkers(
+            lng = sr$end_pt[2], lat = sr$end_pt[1],
+            radius = 7, color = "#8e44ad", fillColor = "#8e44ad",
+            fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
+            popup = paste0(
+              "<b>Street End Point</b><br>",
+              "<b>Street:</b> ", sr$StreetName, "<br>",
+              "<b>Landmark:</b> ", sr$ReferencePointEnd, "<br>",
+              "<b>Coords:</b> ", sr$ReferenceCoordinatesEnd
+            )
+          )
+        }
+        m <- m %>% addCircleMarkers(
+          lng = sr$start_pt[2], lat = sr$start_pt[1],
+          radius = 7, color = "#d35400", fillColor = "#d35400",
+          fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
+          popup = paste0(
+            "<b>Street Start Point</b><br>",
+            "<b>Street:</b> ", sr$StreetName, "<br>",
+            "<b>Landmark:</b> ", sr$ReferencePointStart, "<br>",
+            "<b>Coords:</b> ", sr$ReferenceCoordinatesStart
+          )
+        )
+      }
+    }
+    
+    if (mode %in% c("all", "addr_only") && nrow(pts) > 0) {
+      prop_pts <- pts[!is.na(pts$Lat) & !is.na(pts$Lon), , drop = FALSE]
+      prox_pts <- pts[!is.na(pts$NrLat) & !is.na(pts$NrLon), , drop = FALSE]
+      
+      if (nrow(prop_pts) > 0) {
+        m <- m %>% addCircleMarkers(
+          data = prop_pts,
+          lng = ~Lon, lat = ~Lat,
+          radius = 6, color = "#16a085", fillColor = "#16a085",
+          fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
+          popup = ~paste0(
+            "<b>Property Coordinate (", AddressID, ")</b><br>",
+            "<b>Address:</b> ", GeneratedAddress, "<br>",
+            "<b>Property Coords:</b> ", PropertyCoordinates, "<br>",
+            "<b>Proximal Road Coords:</b> ", NearestRoadCoordinates, "<br>",
+            "<b>Dist From Start:</b> ", DistFromStart_m, " m | <b>Walk:</b> ", WalkOffset_m, " m"
+          )
+        )
+      }
+      
+      if (nrow(prox_pts) > 0) {
+        m <- m %>% addCircleMarkers(
+          data = prox_pts,
+          lng = ~NrLon, lat = ~NrLat,
+          radius = 6, color = "#c0392b", fillColor = "#c0392b",
+          fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
+          popup = ~paste0(
+            "<b>Proximal Street Coordinate (", AddressID, ")</b><br>",
+            "<b>Street:</b> ", StreetName, "<br>",
+            "<b>Proximal Road Coords:</b> ", NearestRoadCoordinates, "<br>",
+            "<b>Property Coords:</b> ", PropertyCoordinates, "<br>",
+            "<b>Walk Offset:</b> ", WalkOffset_m, " m"
+          )
+        )
+      }
+      
+      for (i in seq_len(nrow(pts))) {
+        row_i <- pts[i, , drop = FALSE]
+        if (!is.na(row_i$Lat) && !is.na(row_i$Lon) && !is.na(row_i$NrLat) && !is.na(row_i$NrLon)) {
+          m <- m %>% addPolylines(
+            lng = c(row_i$NrLon, row_i$Lon),
+            lat = c(row_i$NrLat, row_i$Lat),
+            color = "#e67e22", weight = 2, dashArray = "4,4", opacity = 0.85,
+            popup = paste0(
+              "<b>Proximal Road -> Property (", row_i$AddressID, ")</b><br>",
+              "<b>Walk / Offset Distance:</b> ", row_i$WalkOffset_m, " m"
+            )
+          )
+        }
+      }
+    }
+    
+    m
+  })
+  
+  output$tbl_viz_coords <- renderDT({
+    vf <- viz_filtered()
+    summary_df <- vf$pts[, intersect(
+      c(
+        "AddressID", "City", "StreetName", "GeneratedAddress",
+        "ReferencePointStart", "ReferencePointEnd",
+        "PropertyCoordinates", "NearestRoadCoordinates",
+        "DistFromStart_m", "WalkOffset_m", "SideParity"
+      ),
+      names(vf$pts)
+    ), drop = FALSE]
+    datatable(summary_df, options = list(scrollX = TRUE, pageLength = 10))
+  })
   
   output$geo_map <- renderLeaflet({
     d <- datasets()
