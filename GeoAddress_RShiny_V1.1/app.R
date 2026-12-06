@@ -8,6 +8,7 @@
 #   - Proximity uniqueness scoped by (City, Street, ReferencePoint, PropDirection)
 #   - +2m parity-preserving collision resolution across Master + Batch records
 #   - Built-in sample loader + custom CSV upload + interactive Leaflet map + CSV exports
+#   - Built-in Instructions & Schema tab documenting app usage and CSV requirements
 #
 # Required R packages:
 #   install.packages(c("shiny", "bslib", "DT", "leaflet", "dplyr", "stringr"))
@@ -429,6 +430,189 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
 }
 
 # ==============================================================================
+# INSTRUCTIONS & SCHEMA TAB CONTENT
+# ==============================================================================
+instructions_tab <- nav_panel(
+  "Instructions & Schema",
+  br(),
+  layout_columns(
+    col_widths = c(6, 6),
+    card(
+      card_header("How to Use the Geo-Addressing Engine"),
+      card_body(
+        tags$ol(
+          tags$li(
+            tags$strong("Select Data Source (Sidebar): "),
+            "Keep ", tags$code("Use bundled sample CSVs"), " checked to load ",
+            tags$code("Street_References_Master.csv"), ", ", tags$code("address_master.csv"),
+            ", and ", tags$code("New_address_Added.csv"), " when present, or upload custom CSV files for any of the three inputs."
+          ),
+          tags$li(
+            tags$strong("Set Option A Parameters: "),
+            "Adjust ", tags$strong("Off-Street Walk Threshold (m)"), " (default ", tags$code("5"),
+            " m) to control when perpendicular walk distance and side (", tags$code("L"), "/", tags$code("R"),
+            ") are appended to street numbers, and enter optional ", tags$strong("City Center Overrides"),
+            " as ", tags$code("City = lat, lon"), " lines."
+          ),
+          tags$li(
+            tags$strong("Review Outputs & Export CSVs: "),
+            "Inspect ", tags$strong("New Batch Output"), ", ", tags$strong("Updated Master Book"),
+            ", ", tags$strong("Initial Master Book"), ", and ", tags$strong("Normalized Street Registry"),
+            ", and click the download buttons to save results."
+          ),
+          tags$li(
+            tags$strong("Explore the Interactive Map: "),
+            "Open ", tags$strong("Interactive Map View"), ", filter by ", tags$strong("City / Locality"),
+            ", switch base map tiles, and click corridor lines, anchor pins, or address markers for details."
+          )
+        )
+      )
+    ),
+    card(
+      card_header("Coordinate & Parity Rules (Option A)"),
+      card_body(
+        tags$ul(
+          tags$li(
+            tags$strong("Coordinate Format: "),
+            "Coordinates must be comma-separated decimal degrees (", tags$code("lat, lon"), "), e.g., ",
+            tags$code("28.7045, 80.5665"), ". Missing or non-numeric pairs are flagged as ",
+            tags$code("INVALID_OR_MISSING_COORDINATES"), "."
+          ),
+          tags$li(
+            tags$strong("Direction-of-Travel Parity: "),
+            "Along a corridor from Start to End, properties on the Left receive ", tags$strong("ODD"),
+            " meter-based numbers and properties on the Right receive ", tags$strong("EVEN"), " numbers."
+          ),
+          tags$li(
+            tags$strong("Directional Suffixes & Proximity Anchors: "),
+            "Trailing ", tags$code("N"), ", ", tags$code("S"), ", ", tags$code("E"), ", or ", tags$code("W"),
+            " street suffixes are preserved for divided corridors; proximity or zero-length anchors compute distance and bearing from the reference point."
+          ),
+          tags$li(
+            tags$strong("Collision Resolution: "),
+            "Duplicate address keys across initial master and new batch records increment by ",
+            tags$code("+2m"), " to preserve odd/even parity."
+          )
+        )
+      )
+    )
+  ),
+  br(),
+  card(
+    card_header("Worked Examples: Distance Calculations & Address Numbering"),
+    card_body(
+      p("All distances use spherical Haversine distance (Earth radius = 6,371,000 m) and local planar segment projection from Start to End coordinates."),
+      layout_columns(
+        col_widths = c(6, 6),
+        card(
+          card_header("A. Distance Calculations"),
+          card_body(
+            tags$ul(
+              tags$li(
+                tags$strong("Along-Corridor Distance (DistFromStart_m): "),
+                "Projects ", tags$code("NearestRoadCoordinates"), " onto the Start-to-End segment using ",
+                tags$code("project_onto_segment()"), " (clamped to ", tags$code("[0, segment_length]"),
+                ") and rounds to 1 decimal place. Example: if ", tags$code("NearestRoadCoordinates"),
+                " projects ", tags$code("142.36 m"), " past Start toward End, ",
+                tags$code("DistFromStart_m = 142.4"), "."
+              ),
+              tags$li(
+                tags$strong("Off-Street Walk Distance (WalkOffset_m): "),
+                "Computes ", tags$code("round(haversine_m(NearestRoadCoordinates, PropertyCoordinates))"),
+                " (or ", tags$code("0"), " if only one coordinate is provided). Example: road point at ",
+                tags$code("27.7050, 85.3180"), " and property at ", tags$code("27.7051, 85.3181"),
+                " gives ", tags$code("WalkOffset_m = 15"), " m."
+              ),
+              tags$li(
+                tags$strong("Proximity Anchor Distance: "),
+                "For proximity types or zero-length segments (", tags$code("SegmentLength_m == 0"),
+                "), distance is measured directly from ", tags$code("ReferenceCoordinatesStart"),
+                " to ", tags$code("PropertyCoordinates"), " via ", tags$code("haversine_m()"),
+                ", with bearing ", tags$code("cardinal_8()"), " from Start to Property."
+              )
+            )
+          )
+        ),
+        card(
+          card_header("B. Street Numbering & Suffixes"),
+          card_body(
+            tags$ul(
+              tags$li(
+                tags$strong("Parity Rounding (Left = ODD, Right = EVEN): "),
+                "Rounds ", tags$code("DistFromStart_m"), " to a positive integer ", tags$code("n"),
+                ". If the point is on the Left (", tags$code("L"), ") of Start -> End and ", tags$code("n"),
+                " is even, it becomes ", tags$code("n + 1"), " (e.g., ", tags$code("142.4 m"), " on Left -> ",
+                tags$code("143"), "). If on the Right (", tags$code("R"), ") and ", tags$code("n"),
+                " is odd, it becomes ", tags$code("n + 1"), " (e.g., ", tags$code("142.4 m"), " on Right -> ",
+                tags$code("142"), ")."
+              ),
+              tags$li(
+                tags$strong("Walk & Unit Suffixes: "),
+                "When not in proximity mode and ", tags$code("WalkOffset_m >= walk_thresh"),
+                ", ", tags$code("-<WalkOffset_m><L|R>"), " is appended (e.g., ", tags$code("143-15L"),
+                "). If ", tags$code("UnitSuffix"), " (e.g., ", tags$code("B2"), ") is supplied, ",
+                tags$code("-B2"), " is appended -> ", tags$code("143-15L-B2 Main Rd, City (Start: ... -> End: ...)"), "."
+              ),
+              tags$li(
+                tags$strong("Proximity Number Format: "),
+                "Uses ", tags$code("<round(dist_from_start)>-<PropDirFromRef>-<RefDirFromCityCenter>"),
+                " (plus optional ", tags$code("-<UnitSuffix>"), "), e.g., ",
+                tags$code("85-NE-S Main Rd, City (Ref: Clock Tower)"), "."
+              ),
+              tags$li(
+                tags$strong("Collision Offset (+2m): "),
+                "If the generated address key already exists in Master or earlier Batch rows, ",
+                tags$code("offset_m"), " increases by ", tags$code("+2"), " (", tags$code("2, 4, 6, ..."),
+                ") until unique, keeping odd/even parity intact and setting ",
+                tags$code("RegistryStatus = OFFSET_+2m"), " (etc.)."
+              )
+            )
+          )
+        )
+      )
+    )
+  ),
+  br(),
+  card(
+    card_header("Required CSV Column Names"),
+    card_body(
+      p("All uploaded files must be UTF-8 CSVs with header names trimmed automatically (leading/trailing spaces and ", tags$code("Unnamed"), " columns are ignored)."),
+      h6("1. Street References Master CSV (default: Street_References_Master.csv)"),
+      tags$table(
+        class = "table table-sm table-bordered table-striped",
+        tags$thead(tags$tr(tags$th("Column Name"), tags$th("Accepted Aliases"), tags$th("Required / Notes"))),
+        tags$tbody(
+          tags$tr(tags$td(tags$code("City")), tags$td(tags$em("None")), tags$td("Required; city or locality name")),
+          tags$tr(tags$td(tags$code("StreetName")), tags$td(tags$code("Street Name")), tags$td("Required; street or corridor name (optional trailing N/S/E/W)")),
+          tags$tr(tags$td(tags$code("ReferenceCoordinatesStart")), tags$td(tags$code("ReferenceCordinatesStart")), tags$td("Required; start/anchor point as 'lat, lon'")),
+          tags$tr(tags$td(tags$code("ReferenceCoordinatesEnd")), tags$td(tags$code("ReferenceCordinatesEnd")), tags$td("Optional (defaults to Start if blank); end point as 'lat, lon'")),
+          tags$tr(tags$td(tags$code("StreetID")), tags$td(tags$em("Auto-generated if omitted")), tags$td("Optional; falls back to ST001, ST002, ...")),
+          tags$tr(tags$td(tags$code("Type")), tags$td(tags$em("Defaults to 'Permanent, Street'")), tags$td("Optional; e.g., 'Permanent, Street' or proximity anchor type")),
+          tags$tr(tags$td(tags$code("StreetDirectionSuffix")), tags$td(tags$code("DirectionSuffix")), tags$td("Optional; explicit N, S, E, or W suffix")),
+          tags$tr(tags$td(tags$code("ReferencePointStart")), tags$td(tags$em("None")), tags$td("Optional; label for start/reference landmark")),
+          tags$tr(tags$td(tags$code("ReferencePointEnd")), tags$td(tags$em("None")), tags$td("Optional; label for end landmark")),
+          tags$tr(tags$td(tags$code("CityCenterCoordinates")), tags$td(tags$code("CityCenter")), tags$td("Optional; 'lat, lon' override per street row"))
+        )
+      ),
+      h6("2. Initial Master & New Batch Address CSVs (defaults: address_master.csv & New_address_Added.csv)"),
+      tags$table(
+        class = "table table-sm table-bordered table-striped",
+        tags$thead(tags$tr(tags$th("Column Name"), tags$th("Accepted Aliases"), tags$th("Required / Notes"))),
+        tags$tbody(
+          tags$tr(tags$td(tags$code("City")), tags$td(tags$em("None")), tags$td("Required; city or locality name")),
+          tags$tr(tags$td(tags$code("StreetName")), tags$td(tags$code("Street ot locality name")), tags$td("Required; target street or locality name")),
+          tags$tr(tags$td(tags$code("PropertyCoordinates")), tags$td(tags$code("Property google point")), tags$td("Required (or NearestRoadCoordinates); 'lat, lon'")),
+          tags$tr(tags$td(tags$code("NearestRoadCoordinates")), tags$td(tags$code("Nearest Road Point")), tags$td("Optional (falls back to PropertyCoordinates); 'lat, lon'")),
+          tags$tr(tags$td(tags$code("AddressID")), tags$td(tags$em("Auto-generated in Master")), tags$td("Optional in Master (AD001...); auto-assigned AD### after Master for Batch")),
+          tags$tr(tags$td(tags$code("Type")), tags$td(tags$em("Defaults to 'Permanent, Street'")), tags$td("Optional; include 'proximity' for proximity-based numbering")),
+          tags$tr(tags$td(tags$code("UnitSuffix")), tags$td(tags$code("Unit"), ", ", tags$code("Floor")), tags$td("Optional; appended unit/floor suffix (e.g., '-A' or '-2F')"))
+        )
+      )
+    )
+  )
+)
+
+# ==============================================================================
 # SHINY UI & SERVER
 # ==============================================================================
 ui <- page_sidebar(
@@ -504,7 +688,8 @@ Kathmandu = 27.7050, 85.3180"
         ))
       ),
       leafletOutput("geo_map", height = "600px")
-    )
+    ),
+    instructions_tab
   )
 )
 
