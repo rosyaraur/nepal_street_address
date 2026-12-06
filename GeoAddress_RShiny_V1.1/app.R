@@ -1,17 +1,17 @@
 # ==============================================================================
-# Universal Reference-Anchored Geo-Addressing Engine v 1.1 - R Shiny
+# Universal Reference-Anchored Geo-Addressing Engine v 1.1 + Single Workout
 # ==============================================================================
 # Features:
 #   - Option A: Direction-of-Travel Parity per Carriageway (Left = ODD, Right = EVEN)
+#   - Straight & Curved Multi-Vertex Street Polylines in Batch & Single Workout
+#   - Two-way bridge: Load any Batch/Master row into Single Workout, or append
+#     Single Workout addresses directly into the Updated Master Book
 #   - Optional Street-Level Directional Suffixes (N, S, E, W) for divided highways
 #   - Auto-computed City Center & 1/2-letter RefDirFromCityCenter (N/NE/E/SE/S/SW/W/NW/C)
 #   - Proximity uniqueness scoped by (City, Street, ReferencePoint, PropDirection)
 #   - +2m parity-preserving collision resolution across Master + Batch records
-#   - Built-in sample loader + custom CSV upload + interactive Leaflet map + CSV exports
-#   - Built-in Instructions & Schema tab documenting app usage and CSV requirements
-#   - Interactive Visualization tab for street start/end, property & proximal road points
 #
-# Required R packages:
+# Required R packages (all Shinylive/webR compatible):
 #   install.packages(c("shiny", "bslib", "DT", "leaflet", "dplyr", "stringr"))
 # ==============================================================================
 
@@ -34,6 +34,20 @@ parse_coord <- function(val) {
   lon <- suppressWarnings(as.numeric(parts[2]))
   if (is.na(lat) || is.na(lon)) return(NULL)
   c(lat, lon)
+}
+
+parse_polyline <- function(val) {
+  if (is.null(val) || is.na(val)) return(list())
+  s <- trimws(as.character(val))
+  if (!nzchar(s) || tolower(s) %in% c("nan", "na")) return(list())
+  raw_pts <- strsplit(s, "[;\r\n]+")[[1]]
+  pts <- lapply(raw_pts, parse_coord)
+  Filter(Negate(is.null), pts)
+}
+
+fmt_coord <- function(pt) {
+  if (is.null(pt)) return("")
+  sprintf("%.14f, %.14f", pt[1], pt[2])
 }
 
 haversine_m <- function(p1, p2) {
@@ -66,7 +80,7 @@ cardinal_8 <- function(bearing) {
 
 project_onto_segment <- function(p, a, b) {
   if (is.null(p) || is.null(a) || is.null(b)) {
-    return(list(along_m = 0.0, seg_len = 0.0, perp_m = 1e9, side = "R"))
+    return(list(along_m = 0.0, seg_len = 0.0, perp_m = 1e9, side = "R", proj_pt = a))
   }
   lat0 <- 0.5 * (a[1] + b[1]) * pi / 180.0
   m_per_deg_lat <- 111132.92 - 559.82 * cos(2.0 * lat0)
@@ -77,14 +91,54 @@ project_onto_segment <- function(p, a, b) {
   py <- (p[1] - a[1]) * m_per_deg_lat
   seg_len <- sqrt(bx^2 + by^2)
   if (seg_len < 1e-6) {
-    return(list(along_m = 0.0, seg_len = 0.0, perp_m = sqrt(px^2 + py^2), side = "R"))
+    return(list(along_m = 0.0, seg_len = 0.0, perp_m = sqrt(px^2 + py^2), side = "R", proj_pt = a))
   }
   t_val <- max(0.0, min(1.0, (px * bx + py * by) / (seg_len^2)))
   proj_x <- t_val * bx
   proj_y <- t_val * by
   perp_m <- sqrt((px - proj_x)^2 + (py - proj_y)^2)
   side <- ifelse((bx * py - by * px) > 0, "L", "R")
-  list(along_m = t_val * seg_len, seg_len = seg_len, perp_m = perp_m, side = side)
+  proj_lat <- a[1] + (proj_y / m_per_deg_lat)
+  proj_lon <- a[2] + (proj_x / m_per_deg_lon)
+  list(
+    along_m = t_val * seg_len,
+    seg_len = seg_len,
+    perp_m = perp_m,
+    side = side,
+    proj_pt = c(proj_lat, proj_lon)
+  )
+}
+
+project_onto_polyline <- function(p, pts) {
+  if (is.null(p) || length(pts) < 2L) {
+    fallback <- if (length(pts) >= 1L) pts[[1]] else p
+    return(list(along_m = 0.0, seg_len = 0.0, perp_m = 1e9, side = "R", proj_pt = fallback, seg_idx = 1L))
+  }
+  n_seg <- length(pts) - 1L
+  seg_lens <- numeric(n_seg)
+  for (i in seq_len(n_seg)) {
+    seg_lens[i] <- haversine_m(pts[[i]], pts[[i + 1L]])
+  }
+  cum_before <- c(0.0, cumsum(seg_lens))[seq_len(n_seg)]
+  best <- list(
+    along_m = 0.0,
+    seg_len = sum(seg_lens),
+    perp_m = 1e18,
+    side = "R",
+    proj_pt = pts[[1]],
+    seg_idx = 1L
+  )
+  for (i in seq_len(n_seg)) {
+    pr <- project_onto_segment(p, pts[[i]], pts[[i + 1L]])
+    if (pr$perp_m < best$perp_m) {
+      best$along_m <- cum_before[i] + pr$along_m
+      best$perp_m <- pr$perp_m
+      best$side <- pr$side
+      best$proj_pt <- pr$proj_pt
+      best$seg_idx <- i
+    }
+  }
+  best
 }
 
 apply_parity <- function(dist_m, side) {
@@ -150,16 +204,20 @@ prepare_street_registry <- function(df, custom_centers = list()) {
     r <- df[i, , drop = FALSE]
     s_str <- get_col_val(r, c("ReferenceCoordinatesStart", "ReferenceCordinatesStart"))
     e_str <- get_col_val(r, c("ReferenceCoordinatesEnd", "ReferenceCordinatesEnd"))
+    bends_str <- get_col_val(r, c("RoadVertices", "CurveVertices", "IntermediateVertices"))
+    bends <- parse_polyline(bends_str)
+    
     s_pt <- parse_coord(s_str)
     e_pt <- if (nzchar(e_str)) parse_coord(e_str) else s_pt
     if (is.null(s_pt)) next
     
+    poly_pts <- c(list(s_pt), bends, if (!is.null(e_pt)) list(e_pt) else list())
+    
     city <- get_col_val(r, c("City"))
     c_key <- tolower(trimws(city))
     if (is.null(city_pts[[c_key]])) city_pts[[c_key]] <- list()
-    city_pts[[c_key]][[length(city_pts[[c_key]]) + 1]] <- s_pt
-    if (!is.null(e_pt)) {
-      city_pts[[c_key]][[length(city_pts[[c_key]]) + 1]] <- e_pt
+    for (pt in poly_pts) {
+      city_pts[[c_key]][[length(city_pts[[c_key]]) + 1]] <- pt
     }
     
     raw_street <- get_col_val(r, c("StreetName", "Street Name"))
@@ -168,8 +226,19 @@ prepare_street_registry <- function(df, custom_centers = list()) {
     suffix <- if (explicit_suffix %in% c("N", "S", "E", "W")) explicit_suffix else sp$suffix
     formatted_street <- format_street_display(sp$base, suffix)
     
-    seg_len <- if (!is.null(s_pt) && !is.null(e_pt)) round(haversine_m(s_pt, e_pt), 1) else 0.0
-    travel_dir <- if (seg_len > 0) cardinal_8(initial_bearing_deg(s_pt, e_pt)) else "CENTER"
+    arc_len <- if (length(poly_pts) >= 2L) {
+      round(sum(vapply(seq_len(length(poly_pts) - 1L), function(k) {
+        haversine_m(poly_pts[[k]], poly_pts[[k + 1L]])
+      }, numeric(1))), 1)
+    } else {
+      0.0
+    }
+    
+    travel_dir <- if (arc_len > 0 && !is.null(e_pt)) {
+      cardinal_8(initial_bearing_deg(s_pt, e_pt))
+    } else {
+      "CENTER"
+    }
     center_override <- parse_coord(get_col_val(r, c("CityCenterCoordinates", "CityCenter")))
     
     records[[length(records) + 1]] <- list(
@@ -183,10 +252,13 @@ prepare_street_registry <- function(df, custom_centers = list()) {
       ReferenceCoordinatesStart = s_str,
       ReferencePointEnd = get_col_val(r, c("ReferencePointEnd")),
       ReferenceCoordinatesEnd = e_str,
-      SegmentLength_m = seg_len,
+      RoadVertices = bends_str,
+      SegmentLength_m = arc_len,
       TravelDirection = travel_dir,
       start_pt = s_pt,
       end_pt = e_pt,
+      bends = bends,
+      poly_pts = poly_pts,
       center_override = center_override
     )
   }
@@ -235,8 +307,8 @@ resolve_carriageway <- function(city, raw_street_name, nr_pt, reg_list) {
   
   for (sr in reg_list) {
     rs_norm <- normalize_core(sr$StreetName)
-    if (sr$SegmentLength_m > 0) {
-      proj <- project_onto_segment(nr_pt, sr$start_pt, sr$end_pt)
+    if (sr$SegmentLength_m > 0 && length(sr$poly_pts) >= 2L) {
+      proj <- project_onto_polyline(nr_pt, sr$poly_pts)
       along_m <- proj$along_m; seg_len <- proj$seg_len; perp_m <- proj$perp_m; side <- proj$side
     } else {
       along_m <- haversine_m(sr$start_pt, nr_pt); seg_len <- 0.0; perp_m <- 0.0; side <- "R"
@@ -313,7 +385,7 @@ compute_single_row <- function(r, reg_list, existing_env, address_id, walk_thres
   ref_city_dir <- best_sr$RefDirFromCityCenter
   walk_m <- if (!is.null(nr_pt) && !is.null(p_pt)) as.integer(round(haversine_m(nr_pt, p_pt))) else 0L
   walk_side <- if (walk_m >= walk_threshold_m && best_sr$SegmentLength_m > 0) {
-    project_onto_segment(p_pt, best_sr$start_pt, best_sr$end_pt)$side
+    project_onto_polyline(p_pt, best_sr$poly_pts)$side
   } else {
     ""
   }
@@ -422,6 +494,7 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
       ReferenceCoordinatesStart = x$ReferenceCoordinatesStart,
       ReferencePointEnd = x$ReferencePointEnd,
       ReferenceCoordinatesEnd = x$ReferenceCoordinatesEnd,
+      RoadVertices = x$RoadVertices,
       SegmentLength_m = x$SegmentLength_m,
       TravelDirection = x$TravelDirection,
       CityCenterCoords = x$CityCenterCoords,
@@ -433,8 +506,200 @@ assign_batch_addresses <- function(streets_df, master_df, new_df, walk_threshold
   list(registry = reg_df, reg_list = reg_list, master = master_out, batch = batch_out, updated = updated_master)
 }
 
+red_star_icon <- makeIcon(
+  iconUrl = paste0(
+    "data:image/svg+xml;utf8,",
+    URLencode('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"><polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" fill="#e53935" stroke="#ffffff" stroke-width="1.5"/></svg>')
+  ),
+  iconWidth = 28, iconHeight = 28, iconAnchorX = 14, iconAnchorY = 14
+)
+
+blue_star_icon <- makeIcon(
+  iconUrl = paste0(
+    "data:image/svg+xml;utf8,",
+    URLencode('<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24"><polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" fill="#1e88e5" stroke="#ffffff" stroke-width="1.5"/></svg>')
+  ),
+  iconWidth = 28, iconHeight = 28, iconAnchorX = 14, iconAnchorY = 14
+)
+
 # ==============================================================================
-# INSTRUCTIONS & SCHEMA TAB CONTENT (Plain Text / No Cards)
+# SINGLE ADDRESS INTERACTIVE WORKOUT TAB (WITH BATCH BRIDGE)
+# ==============================================================================
+single_workout_tab <- nav_panel(
+  "Single Address Workout",
+  br(),
+  div(
+    class = "px-2",
+    # Bridge bar: Load any existing Batch / Master row into the Single Workout
+    div(
+      class = "bg-light p-2 rounded border mb-3 d-flex align-items-end gap-2 flex-wrap",
+      div(
+        style = "min-width: 340px; flex-grow: 1;",
+        selectInput(
+          "bridge_row_select",
+          strong("Bridge — Load Record from Updated Master / Batch into Workout:"),
+          choices = c("Ramshah Path Demo (Default)" = "__DEMO__"),
+          selected = "__DEMO__",
+          width = "100%"
+        )
+      ),
+      actionButton(
+        "btn_load_bridge_row",
+        "Load Selected Row into Workout",
+        class = "btn-outline-dark btn-sm mb-2"
+      )
+    ),
+    layout_columns(
+      col_widths = c(7, 5),
+      card(
+        full_screen = TRUE,
+        card_header(
+          class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
+          span(strong("Interactive Map Workout"), " — Click map to place active point or trace curved street bends"),
+          div(
+            style = "min-width: 210px;",
+            selectInput(
+              "sw_map_tiles",
+              label = NULL,
+              choices = c(
+                "Esri Satellite Imagery" = "Esri.WorldImagery",
+                "Esri World Street Map" = "Esri.WorldStreetMap",
+                "OpenStreetMap" = "OSM",
+                "CartoDB Positron" = "CartoDB.Positron"
+              ),
+              selected = "Esri.WorldImagery",
+              width = "100%"
+            )
+          )
+        ),
+        card_body(
+          padding = "8px",
+          div(
+            class = "bg-light p-2 rounded mb-2 border",
+            radioButtons(
+              "sw_active_pin",
+              label = strong("Map Click Mode:"),
+              choices = c(
+                "🟣 Street Start" = "start",
+                "🟡 Street Bend (Append)" = "bend",
+                "🟢 Street End" = "end",
+                "🔴★ Property Location" = "prop",
+                "🔵★ Street Location" = "street"
+              ),
+              selected = "prop",
+              inline = TRUE
+            )
+          ),
+          leafletOutput("sw_map", height = "560px")
+        )
+      ),
+      card(
+        card_header(strong("Reference & Address Parameters")),
+        card_body(
+          style = "overflow-y: auto;",
+          h6(class = "text-uppercase text-muted fw-bold mb-2", "Reference Corridor (Straight or Curved)"),
+          div(
+            class = "d-flex align-items-center gap-2 mb-2",
+            span(style = "color:#7b1fa2; font-size: 1.3rem;", "●"),
+            div(
+              class = "flex-grow-1",
+              textInput("sw_coord_start", "Street Start (lat, lon)", value = "27.70784098983305, 85.32153933665951", width = "100%")
+            )
+          ),
+          div(
+            class = "d-flex align-items-start gap-2 mb-2",
+            span(style = "color:#f9a825; font-size: 1.3rem; margin-top: 24px;", "●"),
+            div(
+              class = "flex-grow-1",
+              textAreaInput(
+                "sw_coord_bends",
+                "Intermediate Curve Vertices (Opt., 'lat, lon; lat, lon' in Start -> End order)",
+                value = "",
+                rows = 2,
+                placeholder = "Leave blank for straight street, or click map in 'Street Bend (Append)' mode",
+                width = "100%"
+              )
+            )
+          ),
+          div(
+            class = "d-flex align-items-center gap-2 mb-2",
+            span(style = "color:#2e7d32; font-size: 1.3rem;", "●"),
+            div(
+              class = "flex-grow-1",
+              textInput("sw_coord_end", "Street End (lat, lon)", value = "27.709666308304914, 85.32207756232401", width = "100%")
+            )
+          ),
+          div(
+            class = "mb-3",
+            actionButton("sw_btn_clear_bends", "Clear Bend Vertices", class = "btn-outline-warning btn-sm")
+          ),
+          hr(class = "my-2"),
+          h6(class = "text-uppercase text-muted fw-bold mb-2", "Target Property & Proximal Street"),
+          div(
+            class = "d-flex align-items-center gap-2 mb-2",
+            span(style = "color:#e53935; font-size: 1.3rem;", "★"),
+            div(
+              class = "flex-grow-1",
+              textInput("sw_coord_prop", "Property Location (lat, lon)", value = "27.709181526036744, 85.32184690049654", width = "100%")
+            )
+          ),
+          div(
+            class = "d-flex align-items-center gap-2 mb-2",
+            span(style = "color:#1e88e5; font-size: 1.3rem;", "★"),
+            div(
+              class = "flex-grow-1",
+              textInput("sw_coord_street", "Street Location / Proximal Road Point (lat, lon)", value = "27.709081957767413, 85.32200955806319", width = "100%")
+            )
+          ),
+          div(
+            class = "d-flex gap-2 mb-3 flex-wrap",
+            actionButton("sw_btn_snap_street", "Auto-Snap Street Location to Corridor", class = "btn-outline-primary btn-sm"),
+            actionButton("sw_btn_reset_demo", "Reset Ramshah Path Demo", class = "btn-outline-secondary btn-sm")
+          ),
+          hr(class = "my-2"),
+          fluidRow(
+            column(
+              7,
+              radioButtons(
+                "sw_side_override",
+                strong("Side Toggle (Left = ODD, Right = EVEN)"),
+                choices = c("Auto (From Geometry)" = "AUTO", "Left (ODD)" = "L", "Right (EVEN)" = "R"),
+                selected = "AUTO",
+                inline = TRUE
+              )
+            ),
+            column(
+              5,
+              numericInput("sw_walk_thresh", "Walk Suffix Min (m)", value = 5, min = 0, max = 100)
+            )
+          ),
+          fluidRow(
+            column(6, textInput("sw_street_name", "Street Name", value = "Ramshah Path", width = "100%")),
+            column(3, textInput("sw_city_name", "City", value = "Kathmandu", width = "100%")),
+            column(3, textInput("sw_unit_suffix", "Unit (Opt.)", value = "", placeholder = "e.g. 2F", width = "100%"))
+          ),
+          hr(class = "my-2"),
+          div(
+            class = "p-3 rounded border bg-light",
+            div(class = "text-uppercase text-muted small fw-bold mb-1", "Suggested Address"),
+            h4(class = "text-primary fw-bold mb-2", textOutput("sw_suggested_addr")),
+            uiOutput("sw_calc_breakdown"),
+            br(),
+            actionButton(
+              "btn_append_to_master",
+              "Append to Updated Master Book",
+              class = "btn-success btn-sm"
+            ),
+            span(class = "ms-2 small text-muted", textOutput("sw_append_status", inline = TRUE))
+          )
+        )
+      )
+    )
+  )
+)
+
+# ==============================================================================
+# INSTRUCTIONS & SCHEMA TAB CONTENT
 # ==============================================================================
 instructions_tab <- nav_panel(
   "Instructions & Schema",
@@ -444,135 +709,42 @@ instructions_tab <- nav_panel(
     h4("How to Use the Geo-Addressing Engine"),
     tags$ol(
       tags$li(
-        tags$strong("Select Data Source (Sidebar): "),
-        "Keep ", tags$code("Use bundled sample CSVs"), " checked to load ",
+        tags$strong("Batch CSV Mode (Sidebar): "),
+        "Keep ", tags$code("Use bundled sample CSVs"), " checked or upload ",
         tags$code("Street_References_Master.csv"), ", ", tags$code("address_master.csv"),
-        ", and ", tags$code("New_address_Added.csv"), " when present, or upload custom CSV files for any of the three inputs."
+        ", and ", tags$code("New_address_Added.csv"), " to compute addresses across full datasets."
       ),
       tags$li(
-        tags$strong("Set Option A Parameters: "),
-        "Adjust ", tags$strong("Off-Street Walk Threshold (m)"), " (default ", tags$code("5"),
-        " m) to control when perpendicular walk distance and side (", tags$code("L"), "/", tags$code("R"),
-        ") are appended to street numbers, and enter optional ", tags$strong("City Center Overrides"),
-        " as ", tags$code("City = lat, lon"), " lines."
+        tags$strong("Single Address Workout + Bridge: "),
+        "Use ", tags$strong("Single Address Workout"), " to click points or trace curved street bend vertices directly on the map, inspect any existing row from the batch/master table, or append newly verified addresses into the ",
+        tags$strong("Updated Master Book"), "."
       ),
       tags$li(
-        tags$strong("Review Outputs & Export CSVs: "),
-        "Inspect ", tags$strong("New Batch Output"), ", ", tags$strong("Updated Master Book"),
-        ", ", tags$strong("Initial Master Book"), ", and ", tags$strong("Normalized Street Registry"),
-        ", and click the download buttons to save results."
+        tags$strong("Curved Street Polylines: "),
+        "Supply semicolon-separated ", tags$code("lat, lon"), " bend points in ",
+        tags$code("RoadVertices"), " (CSV) or ", tags$code("Intermediate Curve Vertices"),
+        " (Single Workout) to measure arc-length distance and local Left/Right side parity along curves."
       ),
       tags$li(
-        tags$strong("Explore the Interactive Map & Visualization: "),
-        "Open ", tags$strong("Interactive Map View"), " or ", tags$strong("Visualization"),
-        ", filter by city, street, or address, switch base map tiles, and click corridor lines, anchor pins, or address markers for details."
+        tags$strong("Export Results: "),
+        "Download ", tags$code("New Batch Output"), ", ", tags$code("Updated Master Book"),
+        ", ", tags$code("Initial Master Book"), ", or ", tags$code("Normalized Street Registry"), " as CSV files."
       )
     ),
     hr(),
-    h4("Coordinate & Parity Rules (Option A)"),
-    tags$ul(
-      tags$li(
-        tags$strong("Coordinate Format: "),
-        "Coordinates must be comma-separated decimal degrees (", tags$code("lat, lon"), "), e.g., ",
-        tags$code("28.7045, 80.5665"), ". Missing or non-numeric pairs are flagged as ",
-        tags$code("INVALID_OR_MISSING_COORDINATES"), "."
-      ),
-      tags$li(
-        tags$strong("Direction-of-Travel Parity: "),
-        "Along a corridor from Start to End, properties on the Left receive ", tags$strong("ODD"),
-        " meter-based numbers and properties on the Right receive ", tags$strong("EVEN"), " numbers."
-      ),
-      tags$li(
-        tags$strong("Directional Suffixes & Proximity Anchors: "),
-        "Trailing ", tags$code("N"), ", ", tags$code("S"), ", ", tags$code("E"), ", or ", tags$code("W"),
-        " street suffixes are preserved for divided corridors; proximity or zero-length anchors compute distance and bearing from the reference point."
-      ),
-      tags$li(
-        tags$strong("Collision Resolution: "),
-        "Duplicate address keys across initial master and new batch records increment by ",
-        tags$code("+2m"), " to preserve odd/even parity."
-      )
-    ),
-    hr(),
-    h4("Required CSV Column Names"),
-    p("All uploaded files must be UTF-8 CSVs with header names trimmed automatically (leading/trailing spaces and ", tags$code("Unnamed"), " columns are ignored)."),
-    h5("1. Street References Master CSV (default: Street_References_Master.csv)"),
-    tags$table(
-      class = "table table-sm table-bordered table-striped",
-      tags$thead(tags$tr(tags$th("Column Name"), tags$th("Accepted Aliases"), tags$th("Required / Notes"))),
-      tags$tbody(
-        tags$tr(tags$td(tags$code("City")), tags$td(tags$em("None")), tags$td("Required; city or locality name")),
-        tags$tr(tags$td(tags$code("StreetName")), tags$td(tags$code("Street Name")), tags$td("Required; street or corridor name (optional trailing N/S/E/W)")),
-        tags$tr(tags$td(tags$code("ReferenceCoordinatesStart")), tags$td(tags$code("ReferenceCordinatesStart")), tags$td("Required; start/anchor point as 'lat, lon'")),
-        tags$tr(tags$td(tags$code("ReferenceCoordinatesEnd")), tags$td(tags$code("ReferenceCordinatesEnd")), tags$td("Optional (defaults to Start if blank); end point as 'lat, lon'")),
-        tags$tr(tags$td(tags$code("StreetID")), tags$td(tags$em("Auto-generated if omitted")), tags$td("Optional; falls back to ST001, ST002, ...")),
-        tags$tr(tags$td(tags$code("Type")), tags$td(tags$em("Defaults to 'Permanent, Street'")), tags$td("Optional; e.g., 'Permanent, Street' or proximity anchor type")),
-        tags$tr(tags$td(tags$code("StreetDirectionSuffix")), tags$td(tags$code("DirectionSuffix")), tags$td("Optional; explicit N, S, E, or W suffix")),
-        tags$tr(tags$td(tags$code("ReferencePointStart")), tags$td(tags$em("None")), tags$td("Optional; label for start/reference landmark")),
-        tags$tr(tags$td(tags$code("ReferencePointEnd")), tags$td(tags$em("None")), tags$td("Optional; label for end landmark")),
-        tags$tr(tags$td(tags$code("CityCenterCoordinates")), tags$td(tags$code("CityCenter")), tags$td("Optional; 'lat, lon' override per street row"))
-      )
-    ),
-    h5("2. Initial Master & New Batch Address CSVs (defaults: address_master.csv & New_address_Added.csv)"),
-    tags$table(
-      class = "table table-sm table-bordered table-striped",
-      tags$thead(tags$tr(tags$th("Column Name"), tags$th("Accepted Aliases"), tags$th("Required / Notes"))),
-      tags$tbody(
-        tags$tr(tags$td(tags$code("City")), tags$td(tags$em("None")), tags$td("Required; city or locality name")),
-        tags$tr(tags$td(tags$code("StreetName")), tags$td(tags$code("Street ot locality name")), tags$td("Required; target street or locality name")),
-        tags$tr(tags$td(tags$code("PropertyCoordinates")), tags$td(tags$code("Property google point")), tags$td("Required (or NearestRoadCoordinates); 'lat, lon'")),
-        tags$tr(tags$td(tags$code("NearestRoadCoordinates")), tags$td(tags$code("Nearest Road Point")), tags$td("Optional (falls back to PropertyCoordinates); 'lat, lon'")),
-        tags$tr(tags$td(tags$code("AddressID")), tags$td(tags$em("Auto-generated in Master")), tags$td("Optional in Master (AD001...); auto-assigned AD### after Master for Batch")),
-        tags$tr(tags$td(tags$code("Type")), tags$td(tags$em("Defaults to 'Permanent, Street'")), tags$td("Optional; include 'proximity' for proximity-based numbering")),
-        tags$tr(tags$td(tags$code("UnitSuffix")), tags$td(tags$code("Unit"), ", ", tags$code("Floor")), tags$td("Optional; appended unit/floor suffix (e.g., '-A' or '-2F')"))
-      )
-    ),
-    hr(),
-    h4("Examples: Distance Calculations & Address Numbering"),
-    p("All distances use spherical Haversine distance (Earth radius = 6,371,000 m) and local planar segment projection from Start to End coordinates."),
-    tags$ul(
-      tags$li(
-        tags$strong("Along-Corridor Distance (DistFromStart_m): "),
-        "Projects ", tags$code("NearestRoadCoordinates"), " onto the Start-to-End segment (clamped to ",
-        tags$code("[0, segment_length]"), ") and rounds to 1 decimal place. For example, if the nearest road point projects ",
-        tags$code("142.36 m"), " from Start toward End, ", tags$code("DistFromStart_m = 142.4"), "."
-      ),
-      tags$li(
-        tags$strong("Off-Street Walk Distance (WalkOffset_m): "),
-        "Computes ", tags$code("round(haversine_m(NearestRoadCoordinates, PropertyCoordinates))"),
-        " (or ", tags$code("0"), " if only one coordinate is provided). For example, if the road point is at ",
-        tags$code("27.7050, 85.3180"), " and the property is at ", tags$code("27.7051, 85.3181"),
-        ", ", tags$code("WalkOffset_m = 15"), " m."
-      ),
-      tags$li(
-        tags$strong("Left = ODD / Right = EVEN Numbering: "),
-        "Rounds ", tags$code("DistFromStart_m"), " to a positive integer ", tags$code("n"),
-        ". On the Left (", tags$code("L"), ") of Start -> End, even numbers bump to ", tags$code("n + 1"),
-        " (e.g., ", tags$code("142.4 m"), " on Left becomes ", tags$code("143"), "). On the Right (",
-        tags$code("R"), "), odd numbers bump to ", tags$code("n + 1"), " (e.g., ", tags$code("142.4 m"),
-        " on Right becomes ", tags$code("142"), ")."
-      ),
-      tags$li(
-        tags$strong("Walk & Unit Suffixes: "),
-        "When not in proximity mode and ", tags$code("WalkOffset_m >= walk_thresh"),
-        ", ", tags$code("-<WalkOffset_m><L|R>"), " is added (e.g., ", tags$code("143-15L"),
-        "). With ", tags$code("UnitSuffix = B2"), ", it becomes ",
-        tags$code("143-15L-B2 Main Rd, City (Start: ... -> End: ...)"), "."
-      ),
-      tags$li(
-        tags$strong("Proximity Mode & +2m Collision Offset: "),
-        "For proximity or zero-length anchors, distance and 8-direction bearing are measured from ",
-        tags$code("ReferenceCoordinatesStart"), " to ", tags$code("PropertyCoordinates"),
-        " (e.g., ", tags$code("85-NE-S Main Rd, City (Ref: Clock Tower)"), "). If an address key already exists, ",
-        "the number increases by ", tags$code("+2m"), " (", tags$code("2, 4, 6, ..."),
-        ") until unique while keeping parity intact."
-      )
+    h4("Optional Curve Vertex Column"),
+    p(
+      "In ", tags$code("Street_References_Master.csv"), ", add an optional ",
+      tags$code("RoadVertices"), " column containing semicolon-separated ",
+      tags$code("lat, lon"), " intermediate vertices between ",
+      tags$code("ReferenceCoordinatesStart"), " and ", tags$code("ReferenceCoordinatesEnd"),
+      ". If omitted or blank, straight start-to-end projection is used."
     )
   )
 )
 
 # ==============================================================================
-# VISUALIZATION TAB CONTENT (Street Start/End, Property & Proximal Road Point)
+# VISUALIZATION TAB CONTENT
 # ==============================================================================
 viz_tab <- nav_panel(
   "Visualization",
@@ -580,14 +752,8 @@ viz_tab <- nav_panel(
   div(
     class = "px-2",
     fluidRow(
-      column(
-        4,
-        selectInput("viz_city", "1. Select City / Locality:", choices = c("All"), selected = "All")
-      ),
-      column(
-        4,
-        selectInput("viz_street", "2. Select Street / Corridor:", choices = c("All"), selected = "All")
-      ),
+      column(4, selectInput("viz_city", "1. Select City / Locality:", choices = c("All"), selected = "All")),
+      column(4, selectInput("viz_street", "2. Select Street / Corridor:", choices = c("All"), selected = "All")),
       column(
         4,
         selectInput(
@@ -603,10 +769,7 @@ viz_tab <- nav_panel(
       )
     ),
     fluidRow(
-      column(
-        6,
-        selectInput("viz_address", "4. Highlight Specific Address (Optional):", choices = c("All in Selection"), selected = "All in Selection")
-      ),
+      column(6, selectInput("viz_address", "4. Highlight Specific Address (Optional):", choices = c("All in Selection"), selected = "All in Selection")),
       column(
         6,
         selectInput(
@@ -626,7 +789,7 @@ viz_tab <- nav_panel(
       tags$strong("Legend: "),
       tags$span(style = "color:#d35400; font-weight:bold;", "● Street Start"), " | ",
       tags$span(style = "color:#8e44ad; font-weight:bold;", "● Street End"), " | ",
-      tags$span(style = "color:#2c3e50; font-weight:bold;", "— Street Segment"), " | ",
+      tags$span(style = "color:#2c3e50; font-weight:bold;", "— Street Corridor"), " | ",
       tags$span(style = "color:#16a085; font-weight:bold;", "● Property Coordinate"), " | ",
       tags$span(style = "color:#c0392b; font-weight:bold;", "● Proximal Street Coordinate"), " | ",
       tags$span(style = "color:#e67e22; font-weight:bold;", "-- Walk / Proximity Link")
@@ -639,7 +802,7 @@ viz_tab <- nav_panel(
 )
 
 # ==============================================================================
-# SHINY UI & SERVER
+# SHINY UI
 # ==============================================================================
 ui <- page_sidebar(
   title = "Universal Reference-Anchored Geo-Addressing Engine v 1.1 - R Shiny",
@@ -658,11 +821,10 @@ ui <- page_sidebar(
       "custom_centers",
       "City Center Overrides (City = lat, lon)",
       rows = 3,
-      placeholder = "Dhangadhi = 28.7045, 80.5665
-Kathmandu = 27.7050, 85.3180"
+      placeholder = "Dhangadhi = 28.7045, 80.5665\nKathmandu = 27.7050, 85.3180"
     ),
     hr(),
-    helpText("Option A Rules: Left of Start->End = ODD; Right = EVEN; optional E/W/N/S carriageway suffix; +2m collision offset.")
+    helpText("Option A Rules: Left of Start->End = ODD; Right = EVEN; curved polylines supported via RoadVertices; +2m collision offset.")
   ),
   layout_columns(
     fill = FALSE,
@@ -696,6 +858,7 @@ Kathmandu = 27.7050, 85.3180"
       downloadButton("dl_registry", "Download Normalized Street Registry CSV", class = "btn-info mb-2"),
       DTOutput("tbl_registry")
     ),
+    single_workout_tab,
     nav_panel(
       "Interactive Map View",
       br(),
@@ -720,6 +883,9 @@ Kathmandu = 27.7050, 85.3180"
   )
 )
 
+# ==============================================================================
+# SHINY SERVER
+# ==============================================================================
 server <- function(input, output, session) {
   parsed_centers <- reactive({
     res <- list()
@@ -736,7 +902,7 @@ server <- function(input, output, session) {
     res
   })
   
-  datasets <- reactive({
+  base_datasets <- reactive({
     s_path <- if (!is.null(input$f_streets)) input$f_streets$datapath else if (input$use_sample && file.exists("Street_References_Master.csv")) "Street_References_Master.csv" else NULL
     m_path <- if (!is.null(input$f_master)) input$f_master$datapath else if (input$use_sample && file.exists("address_master.csv")) "address_master.csv" else NULL
     b_path <- if (!is.null(input$f_batch)) input$f_batch$datapath else if (input$use_sample && file.exists("New_address_Added.csv")) "New_address_Added.csv" else NULL
@@ -749,8 +915,25 @@ server <- function(input, output, session) {
     assign_batch_addresses(s_df, m_df, b_df, walk_threshold_m = input$walk_thresh, custom_centers = parsed_centers())
   })
   
-  observeEvent(datasets(), {
-    d <- datasets()
+  extra_master_rows <- reactiveVal(NULL)
+  append_msg <- reactiveVal("")
+  
+  observeEvent(base_datasets(), {
+    extra_master_rows(NULL)
+    append_msg("")
+  })
+  
+  active_datasets <- reactive({
+    d <- base_datasets()
+    extras <- extra_master_rows()
+    if (!is.null(extras) && nrow(extras) > 0L) {
+      d$updated <- bind_rows(d$updated, extras)
+    }
+    d
+  })
+  
+  observeEvent(active_datasets(), {
+    d <- active_datasets()
     cities <- c("All", sort(unique(d$updated$City[nzchar(d$updated$City)])))
     updateSelectInput(session, "map_city", choices = cities, selected = "All")
     updateSelectInput(session, "viz_city", choices = cities, selected = "All")
@@ -758,10 +941,19 @@ server <- function(input, output, session) {
     streets <- c("All", sort(unique(c(d$registry$StreetName, d$updated$StreetName))))
     streets <- streets[nzchar(streets)]
     updateSelectInput(session, "viz_street", choices = streets, selected = "All")
+    
+    row_choices <- c("Ramshah Path Demo (Default)" = "__DEMO__")
+    if (nrow(d$updated) > 0L) {
+      labels <- paste0(d$updated$AddressID, " | ", d$updated$City, " | ", d$updated$GeneratedAddress)
+      vals <- paste0("ROW_", seq_len(nrow(d$updated)))
+      row_choices <- c(row_choices, stats::setNames(vals, labels))
+    }
+    cur_sel <- if (!is.null(input$bridge_row_select) && input$bridge_row_select %in% row_choices) input$bridge_row_select else "__DEMO__"
+    updateSelectInput(session, "bridge_row_select", choices = row_choices, selected = cur_sel)
   })
   
-  observeEvent(list(datasets(), input$viz_city), {
-    d <- datasets()
+  observeEvent(list(active_datasets(), input$viz_city), {
+    d <- active_datasets()
     sub_df <- d$updated
     reg_df <- d$registry
     if (!is.null(input$viz_city) && input$viz_city != "All") {
@@ -774,8 +966,8 @@ server <- function(input, output, session) {
     updateSelectInput(session, "viz_street", choices = streets, selected = cur_st)
   })
   
-  observeEvent(list(datasets(), input$viz_city, input$viz_street), {
-    d <- datasets()
+  observeEvent(list(active_datasets(), input$viz_city, input$viz_street), {
+    d <- active_datasets()
     sub_df <- d$updated
     if (!is.null(input$viz_city) && input$viz_city != "All") {
       sub_df <- sub_df[sub_df$City == input$viz_city, , drop = FALSE]
@@ -787,37 +979,319 @@ server <- function(input, output, session) {
     updateSelectInput(session, "viz_address", choices = addr_choices, selected = "All in Selection")
   })
   
-  output$vb_streets <- renderText({ nrow(datasets()$registry) })
-  output$vb_master  <- renderText({ nrow(datasets()$master) })
-  output$vb_batch   <- renderText({ nrow(datasets()$batch) })
-  output$vb_total   <- renderText({ nrow(datasets()$updated) })
+  output$vb_streets <- renderText({ nrow(active_datasets()$registry) })
+  output$vb_master  <- renderText({ nrow(active_datasets()$master) })
+  output$vb_batch   <- renderText({ nrow(active_datasets()$batch) })
+  output$vb_total   <- renderText({ nrow(active_datasets()$updated) })
   
   drop_coords <- function(df) df[, !(names(df) %in% c("Lat", "Lon", "NrLat", "NrLon")), drop = FALSE]
   
-  output$tbl_batch    <- renderDT({ datatable(drop_coords(datasets()$batch), options = list(scrollX = TRUE, pageLength = 15)) })
-  output$tbl_updated  <- renderDT({ datatable(drop_coords(datasets()$updated), options = list(scrollX = TRUE, pageLength = 15)) })
-  output$tbl_initial  <- renderDT({ datatable(drop_coords(datasets()$master), options = list(scrollX = TRUE, pageLength = 15)) })
-  output$tbl_registry <- renderDT({ datatable(datasets()$registry, options = list(scrollX = TRUE, pageLength = 15)) })
+  output$tbl_batch    <- renderDT({ datatable(drop_coords(active_datasets()$batch), options = list(scrollX = TRUE, pageLength = 15)) })
+  output$tbl_updated  <- renderDT({ datatable(drop_coords(active_datasets()$updated), options = list(scrollX = TRUE, pageLength = 15)) })
+  output$tbl_initial  <- renderDT({ datatable(drop_coords(active_datasets()$master), options = list(scrollX = TRUE, pageLength = 15)) })
+  output$tbl_registry <- renderDT({ datatable(active_datasets()$registry, options = list(scrollX = TRUE, pageLength = 15)) })
   
   output$dl_batch <- downloadHandler(
     filename = function() "New_Addresses_Batch_Output_v1.1.csv",
-    content = function(file) write.csv(drop_coords(datasets()$batch), file, row.names = FALSE)
+    content = function(file) write.csv(drop_coords(active_datasets()$batch), file, row.names = FALSE)
   )
   output$dl_updated <- downloadHandler(
     filename = function() "Address_Master_Book_Updated_v1.1.csv",
-    content = function(file) write.csv(drop_coords(datasets()$updated), file, row.names = FALSE)
+    content = function(file) write.csv(drop_coords(active_datasets()$updated), file, row.names = FALSE)
   )
   output$dl_initial <- downloadHandler(
     filename = function() "Address_Master_Book_Initial_v1.1.csv",
-    content = function(file) write.csv(drop_coords(datasets()$master), file, row.names = FALSE)
+    content = function(file) write.csv(drop_coords(active_datasets()$master), file, row.names = FALSE)
   )
   output$dl_registry <- downloadHandler(
     filename = function() "Street_Registry_OptionA_v1.1.csv",
-    content = function(file) write.csv(datasets()$registry, file, row.names = FALSE)
+    content = function(file) write.csv(active_datasets()$registry, file, row.names = FALSE)
   )
   
+  # --- Single Address Workout Bridge & Map Logic ---
+  observeEvent(input$btn_load_bridge_row, {
+    sel <- input$bridge_row_select
+    if (is.null(sel) || identical(sel, "__DEMO__")) {
+      updateTextInput(session, "sw_coord_start", value = "27.70784098983305, 85.32153933665951")
+      updateTextAreaInput(session, "sw_coord_bends", value = "")
+      updateTextInput(session, "sw_coord_end", value = "27.709666308304914, 85.32207756232401")
+      updateTextInput(session, "sw_coord_prop", value = "27.709181526036744, 85.32184690049654")
+      updateTextInput(session, "sw_coord_street", value = "27.709081957767413, 85.32200955806319")
+      updateTextInput(session, "sw_street_name", value = "Ramshah Path")
+      updateTextInput(session, "sw_city_name", value = "Kathmandu")
+      return()
+    }
+    idx <- suppressWarnings(as.integer(sub("^ROW_", "", sel)))
+    d <- active_datasets()
+    req(!is.na(idx), idx >= 1L, idx <= nrow(d$updated))
+    row_df <- d$updated[idx, , drop = FALSE]
+    
+    reg_match <- NULL
+    if ("StreetID" %in% names(row_df) && nzchar(row_df$StreetID[1])) {
+      hits <- Filter(function(x) identical(x$StreetID, row_df$StreetID[1]), d$reg_list)
+      if (length(hits) > 0L) reg_match <- hits[[1]]
+    }
+    if (!is.null(reg_match)) {
+      updateTextInput(session, "sw_coord_start", value = reg_match$ReferenceCoordinatesStart)
+      updateTextAreaInput(session, "sw_coord_bends", value = reg_match$RoadVertices)
+      updateTextInput(session, "sw_coord_end", value = reg_match$ReferenceCoordinatesEnd)
+    }
+    if ("PropertyCoordinates" %in% names(row_df) && nzchar(row_df$PropertyCoordinates[1])) {
+      updateTextInput(session, "sw_coord_prop", value = row_df$PropertyCoordinates[1])
+    }
+    if ("NearestRoadCoordinates" %in% names(row_df) && nzchar(row_df$NearestRoadCoordinates[1])) {
+      updateTextInput(session, "sw_coord_street", value = row_df$NearestRoadCoordinates[1])
+    }
+    if ("StreetName" %in% names(row_df) && nzchar(row_df$StreetName[1])) {
+      updateTextInput(session, "sw_street_name", value = row_df$StreetName[1])
+    }
+    if ("City" %in% names(row_df) && nzchar(row_df$City[1])) {
+      updateTextInput(session, "sw_city_name", value = row_df$City[1])
+    }
+  })
+  
+  observeEvent(input$sw_map_click, {
+    clk <- input$sw_map_click
+    req(clk$lat, clk$lng)
+    new_str <- sprintf("%.14f, %.14f", clk$lat, clk$lng)
+    target <- input$sw_active_pin
+    if (identical(target, "start")) {
+      updateTextInput(session, "sw_coord_start", value = new_str)
+    } else if (identical(target, "bend")) {
+      existing <- trimws(input$sw_coord_bends)
+      updated <- if (nzchar(existing)) paste0(existing, ";\n", new_str) else new_str
+      updateTextAreaInput(session, "sw_coord_bends", value = updated)
+    } else if (identical(target, "end")) {
+      updateTextInput(session, "sw_coord_end", value = new_str)
+    } else if (identical(target, "prop")) {
+      updateTextInput(session, "sw_coord_prop", value = new_str)
+    } else if (identical(target, "street")) {
+      updateTextInput(session, "sw_coord_street", value = new_str)
+    }
+  })
+  
+  observeEvent(input$sw_btn_clear_bends, {
+    updateTextAreaInput(session, "sw_coord_bends", value = "")
+  })
+  
+  observeEvent(input$sw_btn_snap_street, {
+    s_pt <- parse_coord(input$sw_coord_start)
+    e_pt <- parse_coord(input$sw_coord_end)
+    p_pt <- parse_coord(input$sw_coord_prop)
+    req(s_pt, e_pt, p_pt)
+    bends <- parse_polyline(input$sw_coord_bends)
+    proj <- project_onto_polyline(p_pt, c(list(s_pt), bends, list(e_pt)))
+    if (!is.null(proj$proj_pt)) {
+      updateTextInput(session, "sw_coord_street", value = fmt_coord(proj$proj_pt))
+    }
+  })
+  
+  observeEvent(input$sw_btn_reset_demo, {
+    updateTextInput(session, "sw_coord_start", value = "27.70784098983305, 85.32153933665951")
+    updateTextAreaInput(session, "sw_coord_bends", value = "")
+    updateTextInput(session, "sw_coord_end", value = "27.709666308304914, 85.32207756232401")
+    updateTextInput(session, "sw_coord_prop", value = "27.709181526036744, 85.32184690049654")
+    updateTextInput(session, "sw_coord_street", value = "27.709081957767413, 85.32200955806319")
+    updateRadioButtons(session, "sw_side_override", selected = "AUTO")
+    updateTextInput(session, "sw_street_name", value = "Ramshah Path")
+    updateTextInput(session, "sw_city_name", value = "Kathmandu")
+    updateTextInput(session, "sw_unit_suffix", value = "")
+  })
+  
+  sw_state <- reactive({
+    s_pt <- parse_coord(input$sw_coord_start)
+    e_pt <- parse_coord(input$sw_coord_end)
+    bends <- parse_polyline(input$sw_coord_bends)
+    p_pt <- parse_coord(input$sw_coord_prop)
+    st_pt <- parse_coord(input$sw_coord_street)
+    
+    anchor_road <- if (!is.null(st_pt)) st_pt else p_pt
+    target_prop <- if (!is.null(p_pt)) p_pt else st_pt
+    
+    if (is.null(s_pt) || is.null(e_pt) || is.null(anchor_road)) {
+      return(list(valid = FALSE, s_pt = s_pt, e_pt = e_pt, bends = bends, p_pt = p_pt, st_pt = st_pt))
+    }
+    
+    corridor_pts <- c(list(s_pt), bends, list(e_pt))
+    proj_road <- project_onto_polyline(anchor_road, corridor_pts)
+    along_m <- proj_road$along_m
+    seg_len <- proj_road$seg_len
+    
+    auto_side <- if (!is.null(target_prop)) project_onto_polyline(target_prop, corridor_pts)$side else proj_road$side
+    eff_side <- if (input$sw_side_override %in% c("L", "R")) input$sw_side_override else auto_side
+    
+    walk_m <- if (!is.null(st_pt) && !is.null(p_pt)) as.integer(round(haversine_m(st_pt, p_pt))) else 0L
+    road_num <- apply_parity(along_m, eff_side)
+    thresh <- ifelse(is.na(input$sw_walk_thresh), 5L, as.integer(input$sw_walk_thresh))
+    walk_part <- if (walk_m >= thresh && walk_m > 0L) sprintf("-%d%s", walk_m, eff_side) else ""
+    unit_clean <- trimws(input$sw_unit_suffix)
+    unit_part <- if (nzchar(unit_clean)) sprintf("-%s", unit_clean) else ""
+    
+    street_clean <- trimws(input$sw_street_name)
+    city_clean <- trimws(input$sw_city_name)
+    num_token <- sprintf("%d%s%s", road_num, walk_part, unit_part)
+    full_addr <- trimws(sprintf("%s %s, %s", num_token, street_clean, city_clean))
+    
+    list(
+      valid = TRUE,
+      s_pt = s_pt, e_pt = e_pt, bends = bends, corridor_pts = corridor_pts,
+      p_pt = p_pt, st_pt = st_pt,
+      seg_len = round(seg_len, 1), along_m = round(along_m, 1),
+      walk_m = walk_m, auto_side = auto_side, eff_side = eff_side,
+      road_num = road_num, seg_idx = proj_road$seg_idx, n_segs = length(corridor_pts) - 1L,
+      street_clean = street_clean, city_clean = city_clean, full_addr = full_addr
+    )
+  })
+  
+  observeEvent(input$btn_append_to_master, {
+    st <- sw_state()
+    req(st$valid)
+    cur_total <- nrow(active_datasets()$updated)
+    new_id <- sprintf("AD%03d", cur_total + 1L)
+    coord_use <- if (!is.null(st$p_pt)) st$p_pt else st$st_pt
+    
+    new_rec <- data.frame(
+      AddressID = new_id,
+      City = st$city_clean,
+      Type = "Permanent, Street (Interactive)",
+      StreetID = "SW001",
+      StreetName = st$street_clean,
+      StreetDirectionSuffix = "",
+      RefDirFromCityCenter = "",
+      ReferencePointStart = "Start",
+      ReferencePointEnd = "End",
+      PropertyCoordinates = fmt_coord(st$p_pt),
+      NearestRoadCoordinates = fmt_coord(st$st_pt),
+      DistFromStart_m = st$along_m,
+      WalkOffset_m = st$walk_m,
+      SideParity = if (st$eff_side == "L") "Left (ODD)" else "Right (EVEN)",
+      MeterOffsetApplied_m = 0L,
+      GeneratedAddress = st$full_addr,
+      RegistryStatus = "INTERACTIVE_ADDED",
+      Lat = if (!is.null(coord_use)) coord_use[1] else NA_real_,
+      Lon = if (!is.null(coord_use)) coord_use[2] else NA_real_,
+      NrLat = if (!is.null(st$st_pt)) st$st_pt[1] else NA_real_,
+      NrLon = if (!is.null(st$st_pt)) st$st_pt[2] else NA_real_,
+      stringsAsFactors = FALSE
+    )
+    
+    prev <- extra_master_rows()
+    extra_master_rows(if (is.null(prev)) new_rec else bind_rows(prev, new_rec))
+    append_msg(paste0("Added ", new_id, " (", st$full_addr, ") to Updated Master Book."))
+  })
+  
+  output$sw_append_status <- renderText({ append_msg() })
+  
+  output$sw_suggested_addr <- renderText({
+    st <- sw_state()
+    if (!st$valid) return("Enter valid Start, End, and Property/Street coordinates")
+    st$full_addr
+  })
+  
+  output$sw_calc_breakdown <- renderUI({
+    st <- sw_state()
+    if (!st$valid) return(NULL)
+    side_text <- if (st$eff_side == "L") "Left (ODD)" else "Right (EVEN)"
+    auto_note <- if (input$sw_side_override == "AUTO") "Auto-detected" else "Manual override"
+    geom_note <- if (length(st$bends) > 0L) sprintf("Curved (%d bends, seg %d/%d)", length(st$bends), st$seg_idx, st$n_segs) else "Straight (0 bends)"
+    tags$div(
+      class = "small text-secondary",
+      tags$div(
+        strong("Corridor Arc Length: "), paste0(st$seg_len, " m"), paste0(" [", geom_note, "] | "),
+        strong("Along-Curve Distance: "), paste0(st$along_m, " m"), " -> ",
+        strong("Base Number: "), st$road_num
+      ),
+      tags$div(
+        strong("Active Side: "), side_text, paste0(" (", auto_note, ") | "),
+        strong("Walk Offset (Blue * -> Red *): "), paste0(st$walk_m, " m")
+      )
+    )
+  })
+  
+  output$sw_map <- renderLeaflet({
+    leaflet() %>%
+      addProviderTiles(providers$Esri.WorldImagery) %>%
+      setView(lng = 85.32185, lat = 27.70885, zoom = 18)
+  })
+  
+  observeEvent(input$sw_map_tiles, {
+    proxy <- leafletProxy("sw_map") %>% clearTiles()
+    if (input$sw_map_tiles == "OSM") {
+      proxy %>% addTiles(urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution = "&copy; OpenStreetMap contributors")
+    } else if (input$sw_map_tiles == "CartoDB.Positron") {
+      proxy %>% addProviderTiles(providers$CartoDB.Positron)
+    } else if (input$sw_map_tiles == "Esri.WorldStreetMap") {
+      proxy %>% addProviderTiles(providers$Esri.WorldStreetMap)
+    } else {
+      proxy %>% addProviderTiles(providers$Esri.WorldImagery)
+    }
+  })
+  
+  observe({
+    st <- sw_state()
+    proxy <- leafletProxy("sw_map") %>% clearShapes() %>% clearMarkers()
+    
+    if (!is.null(st$s_pt) && !is.null(st$e_pt)) {
+      line_pts <- c(list(st$s_pt), st$bends, list(st$e_pt))
+      proxy <- proxy %>% addPolylines(
+        lng = vapply(line_pts, function(x) x[2], numeric(1)),
+        lat = vapply(line_pts, function(x) x[1], numeric(1)),
+        color = "#ffeb3b", weight = 4, opacity = 0.85,
+        popup = paste0("<b>", input$sw_street_name, "</b><br>Arc Length: ", st$seg_len, " m")
+      )
+    }
+    
+    if (!is.null(st$st_pt) && !is.null(st$p_pt)) {
+      proxy <- proxy %>% addPolylines(
+        lng = c(st$st_pt[2], st$p_pt[2]),
+        lat = c(st$st_pt[1], st$p_pt[1]),
+        color = "#ff5252", weight = 3, dashArray = "5,5", opacity = 0.95,
+        popup = paste0("<b>Walk Offset:</b> ", st$walk_m, " m")
+      )
+    }
+    
+    if (length(st$bends) > 0L) {
+      for (idx in seq_along(st$bends)) {
+        b_pt <- st$bends[[idx]]
+        proxy <- proxy %>% addCircleMarkers(
+          lng = b_pt[2], lat = b_pt[1],
+          radius = 7, color = "#ffffff", weight = 1.5,
+          fillColor = "#f9a825", fillOpacity = 0.95,
+          popup = paste0("<b>Bend Vertex ", idx, "</b><br>", fmt_coord(b_pt))
+        )
+      }
+    }
+    
+    if (!is.null(st$s_pt)) {
+      proxy <- proxy %>% addCircleMarkers(
+        lng = st$s_pt[2], lat = st$s_pt[1],
+        radius = 10, color = "#ffffff", weight = 2,
+        fillColor = "#7b1fa2", fillOpacity = 0.95,
+        popup = paste0("<b>Street Start</b><br>", fmt_coord(st$s_pt))
+      )
+    }
+    
+    if (!is.null(st$e_pt)) {
+      proxy <- proxy %>% addCircleMarkers(
+        lng = st$e_pt[2], lat = st$e_pt[1],
+        radius = 10, color = "#ffffff", weight = 2,
+        fillColor = "#2e7d32", fillOpacity = 0.95,
+        popup = paste0("<b>Street End</b><br>", fmt_coord(st$e_pt))
+      )
+    }
+    
+    if (!is.null(st$p_pt)) {
+      proxy <- proxy %>% addMarkers(lng = st$p_pt[2], lat = st$p_pt[1], icon = red_star_icon, popup = paste0("<b>Property Location</b><br>", fmt_coord(st$p_pt)))
+    }
+    
+    if (!is.null(st$st_pt)) {
+      proxy <- proxy %>% addMarkers(lng = st$st_pt[2], lat = st$st_pt[1], icon = blue_star_icon, popup = paste0("<b>Street Location</b><br>", fmt_coord(st$st_pt)))
+    }
+  })
+  
+  # --- Visualization & Batch Map Tabs ---
   viz_filtered <- reactive({
-    d <- datasets()
+    d <- active_datasets()
     reg_list <- d$reg_list
     pts <- d$updated
     
@@ -847,10 +1321,7 @@ server <- function(input, output, session) {
     
     m <- leaflet()
     if (tile_src == "OSM") {
-      m <- m %>% addTiles(
-        urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attribution = "&copy; OpenStreetMap contributors"
-      )
+      m <- m %>% addTiles(urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution = "&copy; OpenStreetMap contributors")
     } else if (tile_src == "CartoDB.Positron") {
       m <- m %>% addProviderTiles(providers$CartoDB.Positron)
     } else if (tile_src == "Esri.WorldStreetMap") {
@@ -861,40 +1332,32 @@ server <- function(input, output, session) {
     
     if (mode %in% c("all", "street_only") && length(reg_list) > 0) {
       for (sr in reg_list) {
-        if (sr$SegmentLength_m > 0 && !is.null(sr$end_pt)) {
+        if (sr$SegmentLength_m > 0 && length(sr$poly_pts) >= 2L) {
           m <- m %>% addPolylines(
-            lng = c(sr$start_pt[2], sr$end_pt[2]),
-            lat = c(sr$start_pt[1], sr$end_pt[1]),
+            lng = vapply(sr$poly_pts, function(x) x[2], numeric(1)),
+            lat = vapply(sr$poly_pts, function(x) x[1], numeric(1)),
             color = "#2c3e50", weight = 4, opacity = 0.85,
             popup = paste0(
               "<b>Street:</b> ", sr$StreetName, " (", sr$StreetID, ")<br>",
               "<b>Start:</b> ", sr$ReferencePointStart, " (", sr$ReferenceCoordinatesStart, ")<br>",
               "<b>End:</b> ", sr$ReferencePointEnd, " (", sr$ReferenceCoordinatesEnd, ")<br>",
-              "<b>Length:</b> ", sr$SegmentLength_m, " m"
+              "<b>Arc Length:</b> ", sr$SegmentLength_m, " m"
             )
           )
-          m <- m %>% addCircleMarkers(
-            lng = sr$end_pt[2], lat = sr$end_pt[1],
-            radius = 7, color = "#8e44ad", fillColor = "#8e44ad",
-            fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
-            popup = paste0(
-              "<b>Street End Point</b><br>",
-              "<b>Street:</b> ", sr$StreetName, "<br>",
-              "<b>Landmark:</b> ", sr$ReferencePointEnd, "<br>",
-              "<b>Coords:</b> ", sr$ReferenceCoordinatesEnd
+          if (!is.null(sr$end_pt)) {
+            m <- m %>% addCircleMarkers(
+              lng = sr$end_pt[2], lat = sr$end_pt[1],
+              radius = 7, color = "#8e44ad", fillColor = "#8e44ad",
+              fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
+              popup = paste0("<b>Street End Point</b><br><b>Street:</b> ", sr$StreetName, "<br><b>Coords:</b> ", sr$ReferenceCoordinatesEnd)
             )
-          )
+          }
         }
         m <- m %>% addCircleMarkers(
           lng = sr$start_pt[2], lat = sr$start_pt[1],
           radius = 7, color = "#d35400", fillColor = "#d35400",
           fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
-          popup = paste0(
-            "<b>Street Start Point</b><br>",
-            "<b>Street:</b> ", sr$StreetName, "<br>",
-            "<b>Landmark:</b> ", sr$ReferencePointStart, "<br>",
-            "<b>Coords:</b> ", sr$ReferenceCoordinatesStart
-          )
+          popup = paste0("<b>Street Start Point</b><br><b>Street:</b> ", sr$StreetName, "<br><b>Coords:</b> ", sr$ReferenceCoordinatesStart)
         )
       }
     }
@@ -905,52 +1368,31 @@ server <- function(input, output, session) {
       
       if (nrow(prop_pts) > 0) {
         m <- m %>% addCircleMarkers(
-          data = prop_pts,
-          lng = ~Lon, lat = ~Lat,
+          data = prop_pts, lng = ~Lon, lat = ~Lat,
           radius = 6, color = "#16a085", fillColor = "#16a085",
           fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
-          popup = ~paste0(
-            "<b>Property Coordinate (", AddressID, ")</b><br>",
-            "<b>Address:</b> ", GeneratedAddress, "<br>",
-            "<b>Property Coords:</b> ", PropertyCoordinates, "<br>",
-            "<b>Proximal Road Coords:</b> ", NearestRoadCoordinates, "<br>",
-            "<b>Dist From Start:</b> ", DistFromStart_m, " m | <b>Walk:</b> ", WalkOffset_m, " m"
-          )
+          popup = ~paste0("<b>Property (", AddressID, ")</b><br>", GeneratedAddress, "<br><b>Walk:</b> ", WalkOffset_m, " m")
         )
       }
-      
       if (nrow(prox_pts) > 0) {
         m <- m %>% addCircleMarkers(
-          data = prox_pts,
-          lng = ~NrLon, lat = ~NrLat,
+          data = prox_pts, lng = ~NrLon, lat = ~NrLat,
           radius = 6, color = "#c0392b", fillColor = "#c0392b",
           fillOpacity = 0.9, stroke = TRUE, weight = 1.5,
-          popup = ~paste0(
-            "<b>Proximal Street Coordinate (", AddressID, ")</b><br>",
-            "<b>Street:</b> ", StreetName, "<br>",
-            "<b>Proximal Road Coords:</b> ", NearestRoadCoordinates, "<br>",
-            "<b>Property Coords:</b> ", PropertyCoordinates, "<br>",
-            "<b>Walk Offset:</b> ", WalkOffset_m, " m"
-          )
+          popup = ~paste0("<b>Proximal Street (", AddressID, ")</b><br>", StreetName, "<br><b>Walk:</b> ", WalkOffset_m, " m")
         )
       }
-      
       for (i in seq_len(nrow(pts))) {
         row_i <- pts[i, , drop = FALSE]
         if (!is.na(row_i$Lat) && !is.na(row_i$Lon) && !is.na(row_i$NrLat) && !is.na(row_i$NrLon)) {
           m <- m %>% addPolylines(
-            lng = c(row_i$NrLon, row_i$Lon),
-            lat = c(row_i$NrLat, row_i$Lat),
+            lng = c(row_i$NrLon, row_i$Lon), lat = c(row_i$NrLat, row_i$Lat),
             color = "#e67e22", weight = 2, dashArray = "4,4", opacity = 0.85,
-            popup = paste0(
-              "<b>Proximal Road -> Property (", row_i$AddressID, ")</b><br>",
-              "<b>Walk / Offset Distance:</b> ", row_i$WalkOffset_m, " m"
-            )
+            popup = paste0("<b>Walk / Offset (", row_i$AddressID, "):</b> ", row_i$WalkOffset_m, " m")
           )
         }
       }
     }
-    
     m
   })
   
@@ -969,7 +1411,7 @@ server <- function(input, output, session) {
   })
   
   output$geo_map <- renderLeaflet({
-    d <- datasets()
+    d <- active_datasets()
     pts <- d$updated[!is.na(d$updated$Lat) & !is.na(d$updated$Lon), , drop = FALSE]
     reg_list <- d$reg_list
     
@@ -983,10 +1425,7 @@ server <- function(input, output, session) {
     
     m <- leaflet()
     if (tile_src == "OSM") {
-      m <- m %>% addTiles(
-        urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attribution = "&copy; OpenStreetMap contributors"
-      )
+      m <- m %>% addTiles(urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution = "&copy; OpenStreetMap contributors")
     } else if (tile_src == "CartoDB.Positron") {
       m <- m %>% addProviderTiles(providers$CartoDB.Positron)
     } else if (tile_src == "Esri.WorldStreetMap") {
@@ -996,12 +1435,12 @@ server <- function(input, output, session) {
     }
     
     for (sr in reg_list) {
-      if (sr$SegmentLength_m > 0) {
+      if (sr$SegmentLength_m > 0 && length(sr$poly_pts) >= 2L) {
         m <- m %>% addPolylines(
-          lng = c(sr$start_pt[2], sr$end_pt[2]),
-          lat = c(sr$start_pt[1], sr$end_pt[1]),
+          lng = vapply(sr$poly_pts, function(x) x[2], numeric(1)),
+          lat = vapply(sr$poly_pts, function(x) x[1], numeric(1)),
           color = "#2c3e50", weight = 4, opacity = 0.75,
-          popup = paste0("<b>", sr$StreetName, "</b> (", sr$StreetID, ")<br>Start: ", sr$ReferencePointStart, "<br>End: ", sr$ReferencePointEnd)
+          popup = paste0("<b>", sr$StreetName, "</b> (", sr$StreetID, ")<br>Arc Length: ", sr$SegmentLength_m, " m")
         )
       }
       m <- m %>% addCircleMarkers(
@@ -1012,14 +1451,11 @@ server <- function(input, output, session) {
     }
     
     if (nrow(pts) > 0) {
-      pal <- colorFactor(c("#16a085", "#c0392b", "#2980b9"), domain = unique(pts$RegistryStatus))
+      pal <- colorFactor(c("#16a085", "#c0392b", "#2980b9", "#8e44ad"), domain = unique(pts$RegistryStatus))
       m <- m %>% addCircleMarkers(
-        data = pts,
-        lng = ~Lon, lat = ~Lat,
-        radius = 6,
-        color = ~pal(RegistryStatus),
-        fillOpacity = 0.85,
-        stroke = TRUE, weight = 1,
+        data = pts, lng = ~Lon, lat = ~Lat,
+        radius = 6, color = ~pal(RegistryStatus),
+        fillOpacity = 0.85, stroke = TRUE, weight = 1,
         popup = ~paste0(
           "<b>", AddressID, "</b> (", RegistryStatus, ")<br>",
           "<b>Address:</b> ", GeneratedAddress, "<br>",
