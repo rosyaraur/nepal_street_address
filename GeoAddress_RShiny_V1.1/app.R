@@ -1,5 +1,5 @@
 # ==============================================================================
-# Universal Reference-Anchored Geo-Addressing Engine v 1.2 (Full Merged App)
+# Universal Reference-Anchored Geo-Addressing Engine v 1.3 (Full Merged App)
 # ==============================================================================
 # Features:
 #   - Option A: Direction-of-Travel Parity per Carriageway (Left = ODD, Right = EVEN)
@@ -8,14 +8,15 @@
 #     Single Workout addresses directly into the Updated Master Book
 #   - Clickable Existing Master/Batch address points on Single Workout map:
 #     displays full Master Database address popup & side-panel card on click
-#   - Vector double-ring markers for Property & Street locations
-#   - Candidate Grid & Layers generator: Left = ODD, Right = EVEN along street
-#     at user-defined meter gap, with +1000/layer (< 1 km) or +10000/layer
-#     (1-10 km) across Layers 1..5, map labels, and CSV download
-#   - Optional Street-Level Directional Suffixes (N, S, E, W) for divided highways
-#   - Auto-computed City Center & 1/2-letter RefDirFromCityCenter (N/NE/E/SE/S/SW/W/NW/C)
-#   - Proximity uniqueness scoped by (City, Street, ReferencePoint, PropDirection)
-#   - +2m parity-preserving collision resolution across Master + Batch records
+#   - Candidate Grid & Layers + Interactive Surveyor Assignment:
+#     * Pre-generates Left = ODD, Right = EVEN candidate grid across Layers 1..5
+#       (+1000/layer < 1 km; +10000/layer 1-10 km)
+#     * Surveyor clicks house on map (auto-snaps to nearest AVAILABLE candidate
+#       slot on same side) or clicks a candidate marker directly
+#     * Optional Floor tier (100 = 1st floor .. 2000 = 20th floor), Unit,
+#       Occupant/Business Name, and Survey Notes
+#     * Marks candidate slots AVAILABLE vs ASSIGNED, supports multi-floor/unit
+#       sharing on the same building, and appends directly to Updated Master Book
 #
 # Required R packages (all Shinylive/webR compatible):
 #   install.packages(c("shiny", "bslib", "DT", "leaflet", "dplyr", "stringr"))
@@ -203,11 +204,24 @@ dist_to_parity_num <- function(dist_m, side) {
   }
 }
 
+format_candidate_with_floor_unit <- function(base_num, floor_code, unit_code, street_name, city_name) {
+  fl <- trimws(as.character(floor_code))
+  un <- trimws(as.character(unit_code))
+  token <- as.character(base_num)
+  if (nzchar(fl) && fl != "0") {
+    token <- paste0(token, "-", fl)
+  }
+  if (nzchar(un)) {
+    token <- paste0(token, "-", un)
+  }
+  sprintf("%s %s, %s", token, trimws(street_name), trimws(city_name))
+}
+
 generate_candidate_grid <- function(s_pt, e_pt, bends = list(),
-                                    gap_m = 10,
+                                    gap_m = 12,
                                     max_layers = 5,
-                                    base_setback_m = 6,
-                                    layer_depth_m = 8,
+                                    base_setback_m = 12,
+                                    layer_depth_m = 10,
                                     street_name = "Street",
                                     city_name = "City") {
   if (is.null(s_pt) || is.null(e_pt)) {
@@ -245,6 +259,7 @@ generate_candidate_grid <- function(s_pt, e_pt, bends = list(),
         
         rows[[idx]] <- data.frame(
           CandidateID = sprintf("C%04d", idx),
+          Status = "AVAILABLE",
           City = trimws(city_name),
           StreetName = trimws(street_name),
           Layer = lyr,
@@ -260,6 +275,13 @@ generate_candidate_grid <- function(s_pt, e_pt, bends = list(),
           Lat = round(pt_cand[1], 8),
           Lon = round(pt_cand[2], 8),
           Coordinates = sprintf("%.8f, %.8f", pt_cand[1], pt_cand[2]),
+          HouseCoordinates = "",
+          FloorCode = "",
+          UnitCode = "",
+          AssignedAddress = "",
+          OccupantName = "",
+          SurveyorNotes = "",
+          AssignedCount = 0L,
           stringsAsFactors = FALSE
         )
         idx <- idx + 1L
@@ -841,104 +863,205 @@ single_workout_tab <- nav_panel(
 )
 
 # ==============================================================================
-# CANDIDATE ADDRESS & MULTI-LAYER GENERATOR TAB
+# CANDIDATE ADDRESS, MULTI-LAYER & INTERACTIVE SURVEYOR ASSIGNMENT TAB
 # ==============================================================================
+floor_choices <- c(
+  "None (Base Building)" = "0",
+  stats::setNames(
+    as.character(seq(100, 2000, by = 100)),
+    sprintf("Floor %d (%d)", 1:20, seq(100, 2000, by = 100))
+  )
+)
+
 candidate_grid_tab <- nav_panel(
-  "Candidate Grid & Layers",
+  "Candidate Grid & Surveyor",
   br(),
   div(
     class = "px-2",
     layout_columns(
       col_widths = c(4, 8),
       card(
-        card_header(strong("Corridor, Gap & Layer Settings")),
+        card_header(strong("1. Corridor Setup & 2. Surveyor Assignment")),
         card_body(
           style = "overflow-y: auto;",
           radioButtons(
             "cg_click_mode",
             strong("Map Click Mode:"),
             choices = c(
-              "🟣 Start" = "start",
-              "🟡 Bend (Append)" = "bend",
-              "🟢 End" = "end"
+              "🏠 Surveyor House Pin" = "survey",
+              "🟣 Street Start" = "start",
+              "🟡 Bend" = "bend",
+              "🟢 Street End" = "end"
             ),
-            selected = "end",
+            selected = "survey",
             inline = TRUE
           ),
-          textInput("cg_start", "Street Start (lat, lon)", value = "27.70784098983305, 85.32153933665951", width = "100%"),
-          textAreaInput(
-            "cg_bends",
-            "Intermediate Curve Vertices (Opt., 'lat, lon; lat, lon')",
+          tags$details(
+            open = FALSE,
+            class = "mb-2 p-2 border rounded bg-light",
+            tags$summary(class = "fw-bold small text-primary", "Corridor, Gap & Layer Grid Settings (Expand to Edit)"),
+            br(),
+            textInput("cg_start", "Street Start (lat, lon)", value = "27.70784098983305, 85.32153933665951", width = "100%"),
+            textAreaInput(
+              "cg_bends",
+              "Intermediate Curve Vertices (Opt.)",
+              value = "",
+              rows = 2,
+              width = "100%"
+            ),
+            textInput("cg_end", "Street End (lat, lon)", value = "27.709666308304914, 85.32207756232401", width = "100%"),
+            div(
+              class = "d-flex gap-2 mb-2 flex-wrap",
+              actionButton("cg_btn_clear_bends", "Clear Bends", class = "btn-outline-warning btn-sm"),
+              actionButton("cg_btn_1km_demo", "Demo ~1.5 km (10k Tier)", class = "btn-outline-secondary btn-sm")
+            ),
+            fluidRow(
+              column(6, numericInput("cg_gap_m", "Building / Lot Gap (m)", value = 12, min = 2, max = 500, step = 1)),
+              column(6, sliderInput("cg_layers", "Layers (1–5)", min = 1, max = 5, value = 5, step = 1))
+            ),
+            fluidRow(
+              column(6, numericInput("cg_setback_m", "Layer 1 Setback (m)", value = 12, min = 0, max = 100, step = 1)),
+              column(6, numericInput("cg_layer_depth_m", "Extra Depth / Layer (m)", value = 10, min = 1, max = 100, step = 1))
+            ),
+            fluidRow(
+              column(7, textInput("cg_street", "Street Name", value = "Yogbir Singh Marg", width = "100%")),
+              column(5, textInput("cg_city", "City", value = "Kathmandu", width = "100%"))
+            )
+          ),
+          uiOutput("cg_summary_box"),
+          hr(class = "my-2"),
+          h6(class = "text-uppercase text-muted fw-bold mb-2", "Surveyor Interactive Assignment"),
+          p(
+            class = "small text-muted mb-2",
+            "Click a house on the map in ", tags$strong("Surveyor House Pin"),
+            " mode to auto-snap to the nearest AVAILABLE odd/even candidate slot, or click any candidate dot directly."
+          ),
+          textInput(
+            "sv_house_coord",
+            "House / Property Coordinate (lat, lon)",
             value = "",
-            rows = 2,
+            placeholder = "Click house on map or enter lat, lon",
             width = "100%"
           ),
-          textInput("cg_end", "Street End (lat, lon)", value = "27.709666308304914, 85.32207756232401", width = "100%"),
+          selectInput(
+            "sv_candidate_id",
+            "Matched / Selected Candidate Slot (Strict Left=ODD, Right=EVEN):",
+            choices = c("Click map or choose slot..." = ""),
+            width = "100%"
+          ),
+          checkboxInput(
+            "sv_allow_multi_tenant",
+            "Allow additional Floor/Unit on an already ASSIGNED building number",
+            value = TRUE
+          ),
+          fluidRow(
+            column(
+              6,
+              selectInput(
+                "sv_floor_code",
+                "Floor Tier (100s–2000s)",
+                choices = floor_choices,
+                selected = "0",
+                width = "100%"
+              )
+            ),
+            column(
+              6,
+              textInput(
+                "sv_unit_code",
+                "Unit / Shop # (Opt.)",
+                value = "",
+                placeholder = "e.g. A, 101, U2",
+                width = "100%"
+              )
+            )
+          ),
+          textInput(
+            "sv_occupant_name",
+            "Business / Household Name (Opt.)",
+            value = "",
+            placeholder = "e.g. Himalayan Traders / S. Shrestha",
+            width = "100%"
+          ),
+          textInput(
+            "sv_notes",
+            "Surveyor Notes (Opt.)",
+            value = "",
+            placeholder = "e.g. 4-story concrete building, blue gate",
+            width = "100%"
+          ),
           div(
-            class = "d-flex gap-2 mb-3 flex-wrap",
-            actionButton("cg_btn_clear_bends", "Clear Bends", class = "btn-outline-warning btn-sm"),
-            actionButton("cg_btn_1km_demo", "Demo ~1.5 km (10k Tier)", class = "btn-outline-secondary btn-sm")
+            class = "p-2 rounded border bg-light mb-2",
+            div(class = "text-uppercase text-muted small fw-bold", "Final Address to Assign"),
+            div(class = "fw-bold text-primary fs-5", textOutput("sv_preview_addr")),
+            uiOutput("sv_snap_info")
           ),
+          div(
+            class = "d-flex gap-2 flex-wrap mb-2",
+            actionButton(
+              "sv_btn_assign",
+              "Assign & Save to Updated Master Book",
+              class = "btn-primary flex-grow-1"
+            ),
+            actionButton(
+              "sv_btn_reset_slot",
+              "Release Slot",
+              class = "btn-outline-danger btn-sm"
+            )
+          ),
+          div(class = "small text-success fw-bold mb-2", textOutput("sv_assign_status")),
           hr(class = "my-2"),
-          fluidRow(
-            column(6, numericInput("cg_gap_m", "Building / Lot Gap (m)", value = 12, min = 2, max = 500, step = 1)),
-            column(6, sliderInput("cg_layers", "Layers (1–5)", min = 1, max = 5, value = 5, step = 1))
-          ),
-          fluidRow(
-            column(6, numericInput("cg_setback_m", "Layer 1 Setback (m)", value = 12, min = 0, max = 100, step = 1)),
-            column(6, numericInput("cg_layer_depth_m", "Extra Depth / Layer (m)", value = 10, min = 1, max = 100, step = 1))
-          ),
-          fluidRow(
-            column(7, textInput("cg_street", "Street Name", value = "Yogbir Singh Marg", width = "100%")),
-            column(5, textInput("cg_city", "City", value = "Kathmandu", width = "100%"))
-          ),
-          hr(class = "my-2"),
-          uiOutput("cg_summary_box"),
-          br(),
-          downloadButton("dl_candidate_grid", "Download Candidate Addresses CSV", class = "btn-success w-100")
+          downloadButton("dl_candidate_grid", "Download Candidate Database CSV (with Status)", class = "btn-success w-100")
         )
       ),
       card(
         full_screen = TRUE,
         card_header(
           class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
-          span(strong("Candidate Address & Coordinate Map"), " — Click map to place Start / Bend / End"),
+          span(strong("Candidate & Surveyor Map"), " — Colored = AVAILABLE | Gray = ASSIGNED | Red = House Pin"),
           div(
             class = "d-flex gap-2 align-items-center flex-wrap",
+            selectInput(
+              "cg_filter_status",
+              label = NULL,
+              choices = c("All Status" = "ALL", "Available Only" = "AVAILABLE", "Assigned Only" = "ASSIGNED"),
+              selected = "ALL",
+              width = "140px"
+            ),
             selectInput(
               "cg_filter_layer",
               label = NULL,
               choices = c("All Layers", "Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 5"),
               selected = "All Layers",
-              width = "130px"
+              width = "125px"
             ),
             selectInput(
               "cg_filter_side",
               label = NULL,
-              choices = c("Both Sides (Odd & Even)" = "ALL", "Left Only (ODD)" = "L", "Right Only (EVEN)" = "R"),
+              choices = c("Both Sides" = "ALL", "Left (ODD)" = "L", "Right (EVEN)" = "R"),
               selected = "ALL",
-              width = "185px"
+              width = "135px"
             ),
-            checkboxInput("cg_show_labels", "Show Number Labels", value = TRUE),
+            checkboxInput("cg_show_labels", "Labels", value = TRUE),
             selectInput(
               "cg_tiles",
               label = NULL,
               choices = c(
+                "Esri Satellite" = "Esri.WorldImagery",
                 "OpenStreetMap" = "OSM",
                 "CartoDB Positron" = "CartoDB.Positron",
-                "Esri World Street Map" = "Esri.WorldStreetMap",
-                "Esri Satellite" = "Esri.WorldImagery"
+                "Esri Street" = "Esri.WorldStreetMap"
               ),
-              selected = "OSM",
-              width = "165px"
+              selected = "Esri.WorldImagery",
+              width = "145px"
             )
           )
         ),
         card_body(
           padding = "8px",
-          leafletOutput("cg_map", height = "460px"),
+          leafletOutput("cg_map", height = "480px"),
           br(),
-          h6("Generated Candidate Addresses & Coordinates"),
+          h6("Candidate Address Database (Live Availability & Assigned Records)"),
           DTOutput("tbl_candidate_grid")
         )
       )
@@ -968,20 +1091,23 @@ instructions_tab <- nav_panel(
         tags$strong("Updated Master Book"), "."
       ),
       tags$li(
-        tags$strong("Candidate Grid & Layers: "),
-        "Use ", tags$strong("Candidate Grid & Layers"), " to generate candidate odd (Left) and even (Right) numbers and coordinates along a street at a chosen meter gap across Layers 1–5 (+1000/layer for < 1 km streets; +10000/layer for 1–10 km streets), view labels on the map, and export CSV."
+        tags$strong("Candidate Grid & Interactive Surveyor Assignment: "),
+        "Generate strict Left = ODD / Right = EVEN candidate numbers across Layers 1–5 (+1000/layer < 1 km; +10000/layer 1–10 km). In ",
+        tags$strong("Surveyor House Pin"), " mode, click any building on the map to auto-snap to the nearest AVAILABLE slot on that side, optionally add Floor (",
+        tags$code("100"), "–", tags$code("2000"), "), Unit, Occupant, and Notes, and save directly into the ",
+        tags$strong("Updated Master Book"), "."
       ),
       tags$li(
         tags$strong("Curved Street Polylines: "),
         "Supply semicolon-separated ", tags$code("lat, lon"), " bend points in ",
         tags$code("RoadVertices"), " (CSV) or ", tags$code("Intermediate Curve Vertices"),
-        " (Single Workout / Candidate Grid) to measure arc-length distance and local Left/Right side parity along curves."
+        " to measure arc-length distance and local Left/Right side parity along curves."
       ),
       tags$li(
         tags$strong("Export Results: "),
         "Download ", tags$code("New Batch Output"), ", ", tags$code("Updated Master Book"),
         ", ", tags$code("Initial Master Book"), ", ", tags$code("Normalized Street Registry"),
-        ", or ", tags$code("Candidate Addresses CSV"), "."
+        ", or ", tags$code("Candidate Database CSV"), "."
       )
     ),
     hr(),
@@ -1058,7 +1184,7 @@ viz_tab <- nav_panel(
 # SHINY UI
 # ==============================================================================
 ui <- page_sidebar(
-  title = "Universal Reference-Anchored Geo-Addressing Engine v 1.2 - R Shiny",
+  title = "Universal Reference-Anchored Geo-Addressing Engine v 1.3 - R Shiny",
   theme = bs_theme(bootswatch = "flatly"),
   sidebar = sidebar(
     width = 330,
@@ -1248,19 +1374,19 @@ server <- function(input, output, session) {
   output$tbl_registry <- renderDT({ datatable(active_datasets()$registry, options = list(scrollX = TRUE, pageLength = 15)) })
   
   output$dl_batch <- downloadHandler(
-    filename = function() "New_Addresses_Batch_Output_v1.2.csv",
+    filename = function() "New_Addresses_Batch_Output_v1.3.csv",
     content = function(file) write.csv(drop_coords(active_datasets()$batch), file, row.names = FALSE)
   )
   output$dl_updated <- downloadHandler(
-    filename = function() "Address_Master_Book_Updated_v1.2.csv",
+    filename = function() "Address_Master_Book_Updated_v1.3.csv",
     content = function(file) write.csv(drop_coords(active_datasets()$updated), file, row.names = FALSE)
   )
   output$dl_initial <- downloadHandler(
-    filename = function() "Address_Master_Book_Initial_v1.2.csv",
+    filename = function() "Address_Master_Book_Initial_v1.3.csv",
     content = function(file) write.csv(drop_coords(active_datasets()$master), file, row.names = FALSE)
   )
   output$dl_registry <- downloadHandler(
-    filename = function() "Street_Registry_OptionA_v1.2.csv",
+    filename = function() "Street_Registry_OptionA_v1.3.csv",
     content = function(file) write.csv(active_datasets()$registry, file, row.names = FALSE)
   )
   
@@ -1713,37 +1839,13 @@ server <- function(input, output, session) {
     }
   })
   
-  # --- Candidate Grid & Layers Logic ---
-  observeEvent(input$cg_map_click, {
-    clk <- input$cg_map_click
-    req(clk$lat, clk$lng)
-    coord_txt <- sprintf("%.14f, %.14f", clk$lat, clk$lng)
-    mode <- input$cg_click_mode
-    if (identical(mode, "start")) {
-      updateTextInput(session, "cg_start", value = coord_txt)
-    } else if (identical(mode, "bend")) {
-      cur <- trimws(input$cg_bends)
-      upd <- if (nzchar(cur)) paste0(cur, ";\n", coord_txt) else coord_txt
-      updateTextAreaInput(session, "cg_bends", value = upd)
-    } else if (identical(mode, "end")) {
-      updateTextInput(session, "cg_end", value = coord_txt)
-    }
-  })
+  # ============================================================================
+  # CANDIDATE GRID & INTERACTIVE SURVEYOR ASSIGNMENT LOGIC
+  # ============================================================================
+  cg_store <- reactiveVal(data.frame())
+  sv_assign_msg <- reactiveVal("")
   
-  observeEvent(input$cg_btn_clear_bends, {
-    updateTextAreaInput(session, "cg_bends", value = "")
-  })
-  
-  observeEvent(input$cg_btn_1km_demo, {
-    updateTextInput(session, "cg_start", value = "27.70784098983305, 85.32153933665951")
-    updateTextAreaInput(session, "cg_bends", value = "27.71150000000000, 85.32550000000000")
-    updateTextInput(session, "cg_end", value = "27.71550000000000, 85.33100000000000")
-    updateNumericInput(session, "cg_gap_m", value = 50)
-    updateSliderInput(session, "cg_layers", value = 5)
-    updateTextInput(session, "cg_street", value = "Ring Road Corridor")
-  })
-  
-  cg_result <- reactive({
+  cg_base_grid <- reactive({
     s_pt <- parse_coord(input$cg_start)
     e_pt <- parse_coord(input$cg_end)
     bends <- parse_polyline(input$cg_bends)
@@ -1760,10 +1862,256 @@ server <- function(input, output, session) {
     )
   })
   
+  observeEvent(cg_base_grid(), {
+    res <- cg_base_grid()
+    if (isTRUE(res$valid) && nrow(res$df) > 0L) {
+      cg_store(res$df)
+    } else {
+      cg_store(data.frame())
+    }
+    sv_assign_msg("")
+  })
+  
+  refresh_sv_dropdown <- function(df, selected_id = NULL, allow_multi = TRUE) {
+    if (is.null(df) || nrow(df) == 0L) {
+      updateSelectInput(session, "sv_candidate_id", choices = c("No candidates generated" = ""), selected = "")
+      return()
+    }
+    eligible <- if (isTRUE(allow_multi)) df else df[df$Status == "AVAILABLE", , drop = FALSE]
+    if (nrow(eligible) == 0L) {
+      updateSelectInput(session, "sv_candidate_id", choices = c("No available slots" = ""), selected = "")
+      return()
+    }
+    labels <- sprintf(
+      "%d (%s | L%d | %s) [%s]",
+      eligible$CandidateNumber,
+      eligible$SideParity,
+      eligible$Layer,
+      eligible$CandidateID,
+      eligible$Status
+    )
+    choices <- c("Select candidate slot..." = "", stats::setNames(eligible$CandidateID, labels))
+    sel <- if (!is.null(selected_id) && selected_id %in% eligible$CandidateID) selected_id else ""
+    updateSelectInput(session, "sv_candidate_id", choices = choices, selected = sel)
+  }
+  
+  observeEvent(list(cg_store(), input$sv_allow_multi_tenant), {
+    refresh_sv_dropdown(cg_store(), selected_id = isolate(input$sv_candidate_id), allow_multi = input$sv_allow_multi_tenant)
+  })
+  
+  observeEvent(input$cg_btn_clear_bends, {
+    updateTextAreaInput(session, "cg_bends", value = "")
+  })
+  
+  observeEvent(input$cg_btn_1km_demo, {
+    updateTextInput(session, "cg_start", value = "27.70784098983305, 85.32153933665951")
+    updateTextAreaInput(session, "cg_bends", value = "27.71150000000000, 85.32550000000000")
+    updateTextInput(session, "cg_end", value = "27.71550000000000, 85.33100000000000")
+    updateNumericInput(session, "cg_gap_m", value = 50)
+    updateSliderInput(session, "cg_layers", value = 5)
+    updateTextInput(session, "cg_street", value = "Ring Road Corridor")
+  })
+  
+  # Clicking a candidate marker directly on the map selects it for Surveyor Assignment
+  observeEvent(input$cg_map_marker_click, {
+    clk <- input$cg_map_marker_click
+    req(!is.null(clk$id), startsWith(clk$id, "cand_pt_"))
+    cid <- sub("^cand_pt_", "", clk$id)
+    df <- cg_store()
+    req(nrow(df) > 0L, cid %in% df$CandidateID)
+    row_c <- df[df$CandidateID == cid, , drop = FALSE]
+    if (!nzchar(trimws(input$sv_house_coord))) {
+      updateTextInput(session, "sv_house_coord", value = sprintf("%.8f, %.8f", row_c$Lat[1], row_c$Lon[1]))
+    }
+    refresh_sv_dropdown(df, selected_id = cid, allow_multi = TRUE)
+    sv_assign_msg(sprintf("Selected candidate %d (%s) from map.", row_c$CandidateNumber[1], row_c$SideParity[1]))
+  })
+  
+  # Clicking the map in Surveyor / Start / Bend / End mode
+  observeEvent(input$cg_map_click, {
+    clk <- input$cg_map_click
+    req(clk$lat, clk$lng)
+    coord_txt <- sprintf("%.14f, %.14f", clk$lat, clk$lng)
+    mode <- input$cg_click_mode
+    
+    if (identical(mode, "start")) {
+      updateTextInput(session, "cg_start", value = coord_txt)
+    } else if (identical(mode, "bend")) {
+      cur <- trimws(input$cg_bends)
+      upd <- if (nzchar(cur)) paste0(cur, ";\n", coord_txt) else coord_txt
+      updateTextAreaInput(session, "cg_bends", value = upd)
+    } else if (identical(mode, "end")) {
+      updateTextInput(session, "cg_end", value = coord_txt)
+    } else if (identical(mode, "survey")) {
+      updateTextInput(session, "sv_house_coord", value = sprintf("%.8f, %.8f", clk$lat, clk$lng))
+      df <- cg_store()
+      res <- cg_base_grid()
+      req(nrow(df) > 0L, isTRUE(res$valid))
+      
+      h_pt <- c(clk$lat, clk$lng)
+      proj <- project_onto_polyline(h_pt, res$poly_pts)
+      house_side <- proj$side
+      
+      # Prefer AVAILABLE slots on the same side (strict Left=ODD, Right=EVEN); fallback to any AVAILABLE slot
+      pool <- df[df$Status == "AVAILABLE" & df$Side == house_side, , drop = FALSE]
+      if (nrow(pool) == 0L) {
+        pool <- df[df$Status == "AVAILABLE", , drop = FALSE]
+      }
+      if (nrow(pool) == 0L && isTRUE(input$sv_allow_multi_tenant)) {
+        pool <- df[df$Side == house_side, , drop = FALSE]
+      }
+      if (nrow(pool) > 0L) {
+        dists_m <- vapply(seq_len(nrow(pool)), function(i) {
+          haversine_m(h_pt, c(pool$Lat[i], pool$Lon[i]))
+        }, numeric(1))
+        best_i <- which.min(dists_m)
+        best_cid <- pool$CandidateID[best_i]
+        refresh_sv_dropdown(df, selected_id = best_cid, allow_multi = input$sv_allow_multi_tenant)
+        sv_assign_msg(sprintf(
+          "Auto-snapped to nearest %s slot: %d (%.1f m away).",
+          pool$SideParity[best_i], pool$CandidateNumber[best_i], dists_m[best_i]
+        ))
+      }
+    }
+  })
+  
+  sv_selected_row <- reactive({
+    df <- cg_store()
+    cid <- input$sv_candidate_id
+    if (is.null(df) || nrow(df) == 0L || is.null(cid) || !nzchar(cid)) return(NULL)
+    hit <- df[df$CandidateID == cid, , drop = FALSE]
+    if (nrow(hit) == 0L) NULL else hit[1, , drop = FALSE]
+  })
+  
+  output$sv_preview_addr <- renderText({
+    r <- sv_selected_row()
+    if (is.null(r)) return("Click house on map or select a candidate slot")
+    format_candidate_with_floor_unit(
+      base_num = r$CandidateNumber[1],
+      floor_code = input$sv_floor_code,
+      unit_code = input$sv_unit_code,
+      street_name = r$StreetName[1],
+      city_name = r$City[1]
+    )
+  })
+  
+  output$sv_snap_info <- renderUI({
+    r <- sv_selected_row()
+    if (is.null(r)) return(NULL)
+    h_pt <- parse_coord(input$sv_house_coord)
+    dist_txt <- if (!is.null(h_pt)) sprintf(" | Snap dist: %.1f m", haversine_m(h_pt, c(r$Lat[1], r$Lon[1]))) else ""
+    tags$div(
+      class = "small text-secondary mt-1",
+      tags$strong("Slot: "), r$CandidateID[1], " (Layer ", r$Layer[1], ", ", r$SideParity[1], ", ", r$Status[1], ")", dist_txt
+    )
+  })
+  
+  observeEvent(input$sv_btn_assign, {
+    r <- sv_selected_row()
+    req(!is.null(r))
+    df <- cg_store()
+    cid <- r$CandidateID[1]
+    idx <- which(df$CandidateID == cid)[1]
+    req(!is.na(idx))
+    
+    h_pt <- parse_coord(input$sv_house_coord)
+    coord_use <- if (!is.null(h_pt)) h_pt else c(r$Lat[1], r$Lon[1])
+    house_coord_str <- sprintf("%.8f, %.8f", coord_use[1], coord_use[2])
+    
+    fl_val <- if (!is.null(input$sv_floor_code) && input$sv_floor_code != "0") input$sv_floor_code else ""
+    un_val <- trimws(input$sv_unit_code)
+    occ_val <- trimws(input$sv_occupant_name)
+    note_val <- trimws(input$sv_notes)
+    
+    final_addr <- format_candidate_with_floor_unit(
+      base_num = r$CandidateNumber[1],
+      floor_code = fl_val,
+      unit_code = un_val,
+      street_name = r$StreetName[1],
+      city_name = r$City[1]
+    )
+    
+    # Update Candidate Grid table status & metadata
+    prev_assigned <- df$AssignedAddress[idx]
+    df$Status[idx] <- "ASSIGNED"
+    df$HouseCoordinates[idx] <- house_coord_str
+    df$FloorCode[idx] <- if (nzchar(df$FloorCode[idx]) && nzchar(fl_val)) paste(df$FloorCode[idx], fl_val, sep = "; ") else if (nzchar(fl_val)) fl_val else df$FloorCode[idx]
+    df$UnitCode[idx] <- if (nzchar(df$UnitCode[idx]) && nzchar(un_val)) paste(df$UnitCode[idx], un_val, sep = "; ") else if (nzchar(un_val)) un_val else df$UnitCode[idx]
+    df$AssignedAddress[idx] <- if (nzchar(prev_assigned)) paste(prev_assigned, final_addr, sep = " | ") else final_addr
+    df$OccupantName[idx] <- if (nzchar(df$OccupantName[idx]) && nzchar(occ_val)) paste(df$OccupantName[idx], occ_val, sep = "; ") else if (nzchar(occ_val)) occ_val else df$OccupantName[idx]
+    df$SurveyorNotes[idx] <- if (nzchar(df$SurveyorNotes[idx]) && nzchar(note_val)) paste(df$SurveyorNotes[idx], note_val, sep = "; ") else if (nzchar(note_val)) note_val else df$SurveyorNotes[idx]
+    df$AssignedCount[idx] <- df$AssignedCount[idx] + 1L
+    cg_store(df)
+    
+    # Append to Updated Master Book
+    cur_total <- nrow(active_datasets()$updated)
+    new_id <- sprintf("AD%03d", cur_total + 1L)
+    meta_parts <- c(
+      if (nzchar(occ_val)) paste0("Occupant: ", occ_val) else NULL,
+      if (nzchar(note_val)) paste0("Notes: ", note_val) else NULL
+    )
+    addr_with_meta <- if (length(meta_parts) > 0L) {
+      sprintf("%s [%s]", final_addr, paste(meta_parts, collapse = "; "))
+    } else {
+      final_addr
+    }
+    
+    new_rec <- data.frame(
+      AddressID = new_id,
+      City = r$City[1],
+      Type = sprintf("Candidate Grid L%d (Surveyor)", r$Layer[1]),
+      StreetID = r$CandidateID[1],
+      StreetName = r$StreetName[1],
+      StreetDirectionSuffix = "",
+      RefDirFromCityCenter = "",
+      ReferencePointStart = "Start",
+      ReferencePointEnd = "End",
+      PropertyCoordinates = house_coord_str,
+      NearestRoadCoordinates = r$Coordinates[1],
+      DistFromStart_m = r$DistFromStart_m[1],
+      WalkOffset_m = as.integer(round(r$LateralOffset_m[1])),
+      SideParity = r$SideParity[1],
+      MeterOffsetApplied_m = as.integer(r$TierBase[1]),
+      GeneratedAddress = addr_with_meta,
+      RegistryStatus = "SURVEYOR_ASSIGNED",
+      Lat = coord_use[1],
+      Lon = coord_use[2],
+      NrLat = r$Lat[1],
+      NrLon = r$Lon[1],
+      stringsAsFactors = FALSE
+    )
+    prev_m <- extra_master_rows()
+    extra_master_rows(if (is.null(prev_m)) new_rec else bind_rows(prev_m, new_rec))
+    
+    sv_assign_msg(sprintf("Assigned %s -> saved as %s in Updated Master Book.", final_addr, new_id))
+  })
+  
+  observeEvent(input$sv_btn_reset_slot, {
+    r <- sv_selected_row()
+    req(!is.null(r))
+    df <- cg_store()
+    idx <- which(df$CandidateID == r$CandidateID[1])[1]
+    req(!is.na(idx))
+    df$Status[idx] <- "AVAILABLE"
+    df$HouseCoordinates[idx] <- ""
+    df$FloorCode[idx] <- ""
+    df$UnitCode[idx] <- ""
+    df$AssignedAddress[idx] <- ""
+    df$OccupantName[idx] <- ""
+    df$SurveyorNotes[idx] <- ""
+    df$AssignedCount[idx] <- 0L
+    cg_store(df)
+    sv_assign_msg(sprintf("Released candidate %d back to AVAILABLE.", r$CandidateNumber[1]))
+  })
+  
+  output$sv_assign_status <- renderText({ sv_assign_msg() })
+  
   cg_filtered_df <- reactive({
-    res <- cg_result()
-    if (!isTRUE(res$valid) || nrow(res$df) == 0L) return(data.frame())
-    df <- res$df
+    df <- cg_store()
+    if (is.null(df) || nrow(df) == 0L) return(data.frame())
+    if (!is.null(input$cg_filter_status) && input$cg_filter_status != "ALL") {
+      df <- df[df$Status == input$cg_filter_status, , drop = FALSE]
+    }
     if (!is.null(input$cg_filter_layer) && input$cg_filter_layer != "All Layers") {
       lyr_num <- as.integer(sub("^Layer\\s+", "", input$cg_filter_layer))
       df <- df[df$Layer == lyr_num, , drop = FALSE]
@@ -1775,50 +2123,73 @@ server <- function(input, output, session) {
   })
   
   output$cg_summary_box <- renderUI({
-    res <- cg_result()
+    res <- cg_base_grid()
+    df <- cg_store()
     if (!isTRUE(res$valid)) {
       return(tags$div(class = "alert alert-warning small py-2", "Enter valid Start and End coordinates (lat, lon)."))
     }
+    n_avail <- if (nrow(df) > 0L) sum(df$Status == "AVAILABLE") else 0L
+    n_assgn <- if (nrow(df) > 0L) sum(df$Status == "ASSIGNED") else 0L
     tier_label <- if (res$tier_step == 1000L) "< 1 km (Step +1,000)" else "1–10 km (Step +10,000)"
     tags$div(
       class = "p-2 rounded border bg-light small",
-      tags$div(tags$strong("Corridor Length: "), paste0(res$total_len_m, " m")),
-      tags$div(tags$strong("Numbering Tier: "), tier_label),
-      tags$div(tags$strong("Generated Candidates: "), nrow(res$df))
+      tags$div(tags$strong("Corridor: "), paste0(res$total_len_m, " m | "), tags$strong("Tier: "), tier_label),
+      tags$div(
+        tags$strong("Slots: "), nrow(df), " total (",
+        tags$span(class = "text-success fw-bold", paste0(n_avail, " AVAILABLE")), " / ",
+        tags$span(class = "text-secondary fw-bold", paste0(n_assgn, " ASSIGNED")), ")"
+      )
     )
   })
   
   output$cg_map <- renderLeaflet({
-    res <- cg_result()
-    df <- cg_filtered_df()
-    
-    tile_src <- if (is.null(input$cg_tiles) || !nzchar(input$cg_tiles)) "OSM" else input$cg_tiles
-    m <- leaflet()
-    if (tile_src == "OSM") {
-      m <- m %>% addTiles(urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution = "&copy; OpenStreetMap contributors")
-    } else if (tile_src == "CartoDB.Positron") {
-      m <- m %>% addProviderTiles(providers$CartoDB.Positron)
-    } else if (tile_src == "Esri.WorldStreetMap") {
-      m <- m %>% addProviderTiles(providers$Esri.WorldStreetMap)
+    leaflet() %>%
+      addProviderTiles(providers$Esri.WorldImagery) %>%
+      setView(lng = 85.32185, lat = 27.70885, zoom = 18)
+  })
+  
+  observeEvent(input$cg_tiles, {
+    proxy <- leafletProxy("cg_map") %>% clearTiles()
+    if (input$cg_tiles == "OSM") {
+      proxy %>% addTiles(urlTemplate = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", attribution = "&copy; OpenStreetMap contributors")
+    } else if (input$cg_tiles == "CartoDB.Positron") {
+      proxy %>% addProviderTiles(providers$CartoDB.Positron)
+    } else if (input$cg_tiles == "Esri.WorldStreetMap") {
+      proxy %>% addProviderTiles(providers$Esri.WorldStreetMap)
     } else {
-      m <- m %>% addProviderTiles(providers$Esri.WorldImagery)
+      proxy %>% addProviderTiles(providers$Esri.WorldImagery)
     }
+  })
+  
+  observe({
+    res <- cg_base_grid()
+    df <- cg_filtered_df()
+    sel_row <- sv_selected_row()
+    h_pt <- parse_coord(input$sv_house_coord)
+    
+    proxy <- leafletProxy("cg_map") %>%
+      clearGroup("cg_corridor") %>%
+      clearGroup("cg_candidates") %>%
+      clearGroup("cg_survey_pin")
     
     if (isTRUE(res$valid) && length(res$poly_pts) >= 2L) {
-      m <- m %>%
+      proxy <- proxy %>%
         addPolylines(
           lng = vapply(res$poly_pts, function(x) x[2], numeric(1)),
           lat = vapply(res$poly_pts, function(x) x[1], numeric(1)),
-          color = "#2c3e50", weight = 4, opacity = 0.85,
+          group = "cg_corridor",
+          color = "#ffeb3b", weight = 4, opacity = 0.85,
           options = pathOptions(interactive = FALSE)
         ) %>%
         addCircleMarkers(
           lng = res$poly_pts[[1]][2], lat = res$poly_pts[[1]][1],
+          group = "cg_corridor",
           radius = 8, color = "#ffffff", weight = 2, fillColor = "#7b1fa2", fillOpacity = 1,
           label = "Start", popup = paste0("<b>Start</b><br>", fmt_coord(res$poly_pts[[1]]))
         ) %>%
         addCircleMarkers(
           lng = res$poly_pts[[length(res$poly_pts)]][2], lat = res$poly_pts[[length(res$poly_pts)]][1],
+          group = "cg_corridor",
           radius = 8, color = "#ffffff", weight = 2, fillColor = "#2e7d32", fillOpacity = 1,
           label = "End", popup = paste0("<b>End</b><br>", fmt_coord(res$poly_pts[[length(res$poly_pts)]]))
         )
@@ -1826,14 +2197,26 @@ server <- function(input, output, session) {
     
     if (nrow(df) > 0L) {
       lyr_cols <- c("#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#d62728")
-      pt_cols <- lyr_cols[((df$Layer - 1L) %% length(lyr_cols)) + 1L]
+      pt_cols <- ifelse(
+        df$Status == "ASSIGNED",
+        "#7f8c8d",
+        lyr_cols[((df$Layer - 1L) %% length(lyr_cols)) + 1L]
+      )
+      lbl_txt <- ifelse(
+        df$Status == "ASSIGNED",
+        paste0(df$CandidateNumber, " ✓"),
+        as.character(df$CandidateNumber)
+      )
       
       if (isTRUE(input$cg_show_labels)) {
-        m <- m %>% addCircleMarkers(
-          data = df, lng = ~Lon, lat = ~Lat,
-          radius = 5, color = "#ffffff", weight = 1,
-          fillColor = pt_cols, fillOpacity = 0.9,
-          label = ~as.character(CandidateNumber),
+        proxy <- proxy %>% addCircleMarkers(
+          data = df,
+          layerId = ~paste0("cand_pt_", CandidateID),
+          lng = ~Lon, lat = ~Lat,
+          group = "cg_candidates",
+          radius = 5.5, color = "#ffffff", weight = 1.2,
+          fillColor = pt_cols, fillOpacity = 0.92,
+          label = lbl_txt,
           labelOptions = labelOptions(
             noHide = TRUE,
             direction = "top",
@@ -1841,27 +2224,60 @@ server <- function(input, output, session) {
             style = list("font-weight" = "bold", "padding" = "1px 4px")
           ),
           popup = ~paste0(
-            "<b>", CandidateNumber, "</b> (Layer ", Layer, " | ", SideParity, ")<br>",
-            "<b>Address:</b> ", CandidateAddress, "<br>",
-            "<b>Dist:</b> ", DistFromStart_m, " m | <b>Offset:</b> ", LateralOffset_m, " m<br>",
+            "<b>", CandidateNumber, "</b> [", Status, "]<br>",
+            "<b>Layer ", Layer, " | ", SideParity, "</b><br>",
+            "<b>Base Address:</b> ", CandidateAddress, "<br>",
+            ifelse(nzchar(AssignedAddress), paste0("<b>Assigned:</b> ", AssignedAddress, "<br>"), ""),
+            ifelse(nzchar(OccupantName), paste0("<b>Occupant:</b> ", OccupantName, "<br>"), ""),
             "<b>Coords:</b> ", Coordinates
           )
         )
       } else {
-        m <- m %>% addCircleMarkers(
-          data = df, lng = ~Lon, lat = ~Lat,
-          radius = 5, color = "#ffffff", weight = 1,
-          fillColor = pt_cols, fillOpacity = 0.9,
+        proxy <- proxy %>% addCircleMarkers(
+          data = df,
+          layerId = ~paste0("cand_pt_", CandidateID),
+          lng = ~Lon, lat = ~Lat,
+          group = "cg_candidates",
+          radius = 5.5, color = "#ffffff", weight = 1.2,
+          fillColor = pt_cols, fillOpacity = 0.92,
           popup = ~paste0(
-            "<b>", CandidateNumber, "</b> (Layer ", Layer, " | ", SideParity, ")<br>",
-            "<b>Address:</b> ", CandidateAddress, "<br>",
-            "<b>Dist:</b> ", DistFromStart_m, " m | <b>Offset:</b> ", LateralOffset_m, " m<br>",
+            "<b>", CandidateNumber, "</b> [", Status, "]<br>",
+            "<b>Layer ", Layer, " | ", SideParity, "</b><br>",
+            "<b>Base Address:</b> ", CandidateAddress, "<br>",
+            ifelse(nzchar(AssignedAddress), paste0("<b>Assigned:</b> ", AssignedAddress, "<br>"), ""),
+            ifelse(nzchar(OccupantName), paste0("<b>Occupant:</b> ", OccupantName, "<br>"), ""),
             "<b>Coords:</b> ", Coordinates
           )
         )
       }
     }
-    m
+    
+    if (!is.null(h_pt)) {
+      proxy <- proxy %>%
+        addCircleMarkers(
+          lng = h_pt[2], lat = h_pt[1],
+          group = "cg_survey_pin",
+          radius = 12, color = "#e53935", weight = 3,
+          fillColor = "#ff1744", fillOpacity = 0.35,
+          options = pathOptions(interactive = FALSE)
+        ) %>%
+        addCircleMarkers(
+          lng = h_pt[2], lat = h_pt[1],
+          group = "cg_survey_pin",
+          radius = 6, color = "#ffffff", weight = 2,
+          fillColor = "#e53935", fillOpacity = 1.0,
+          popup = paste0("<b>Surveyor House Pin</b><br>", sprintf("%.8f, %.8f", h_pt[1], h_pt[2]))
+        )
+      if (!is.null(sel_row)) {
+        proxy <- proxy %>% addPolylines(
+          lng = c(h_pt[2], sel_row$Lon[1]),
+          lat = c(h_pt[1], sel_row$Lat[1]),
+          group = "cg_survey_pin",
+          color = "#ff5252", weight = 2.5, dashArray = "5,5", opacity = 0.95,
+          options = pathOptions(interactive = FALSE)
+        )
+      }
+    }
   })
   
   output$tbl_candidate_grid <- renderDT({
@@ -1873,10 +2289,10 @@ server <- function(input, output, session) {
     filename = function() {
       st_slug <- gsub("[^A-Za-z0-9_-]+", "_", trimws(input$cg_street))
       if (!nzchar(st_slug)) st_slug <- "street"
-      sprintf("Candidate_Addresses_%s.csv", st_slug)
+      sprintf("Candidate_Database_%s.csv", st_slug)
     },
     content = function(file) {
-      write.csv(cg_filtered_df(), file, row.names = FALSE)
+      write.csv(cg_store(), file, row.names = FALSE)
     }
   )
   
