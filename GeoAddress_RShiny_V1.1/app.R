@@ -1,11 +1,16 @@
 # ==============================================================================
-# Universal Reference-Anchored Geo-Addressing Engine v2.1 (Clean Surveyor UI)
+# Universal Reference-Anchored Geo-Addressing Engine v2.2 (Clean Surveyor UI)
 # ==============================================================================
 # Updates in v2.1:
 #   - Added manual 5-digit ZIP / Postal Code inputs for both Urban Street and
 #     Rural Territory modes with strict 5-digit normalization/validation.
 #   - Added `ZipCode` column to candidate grid, assigned records, live address
 #     preview, map popups, and CSV export/import.
+# Updates in v2.2:
+#   - Added variable angular spoke density (`r_spokes`, 12–144 rays) to Rural
+#     Territory grid generation for dense settlements (e.g., mountain bazaars).
+#   - Added collision-free sub-indexing for overlapping radial distance/quadrant
+#     slots while keeping base quadrant-distance numbering intact.
 # ==============================================================================
 
 library(shiny)
@@ -239,31 +244,31 @@ compute_rural_number <- function(dist_m, quad_prefix) {
   km_ring * 10000L + as.integer(quad_prefix) + rem_m
 }
 
-generate_rural_territory_grid <- function(center_pt, radius_m = 400, ring_step_m = 50,
-                                          sector_deg = 30, territory_name = "Tole / Village",
+generate_rural_territory_grid <- function(center_pt, radius_m = 400, ring_step_m = 25,
+                                          n_spokes = 36, territory_name = "Tole / Village",
                                           city_name = "Municipality", zip_code = "") {
   if (is.null(center_pt)) {
-    return(list(valid = FALSE, df = data.frame(), center_pt = NULL, radius_m = 0))
+    return(list(valid = FALSE, df = data.frame(), center_pt = NULL, radius_m = 0, n_spokes = 0L))
   }
   radius_m <- max(50.0, as.numeric(radius_m))
-  ring_step_m <- max(10.0, as.numeric(ring_step_m))
-  sector_deg <- max(10.0, min(90.0, as.numeric(sector_deg)))
+  ring_step_m <- max(5.0, as.numeric(ring_step_m))
+  n_spokes <- max(12L, min(144L, as.integer(n_spokes)))
+  sector_deg <- 360.0 / n_spokes
   zp_clean <- if (grepl("^[0-9]{5}$", trimws(zip_code))) trimws(zip_code) else ""
   
   rings <- seq(ring_step_m, radius_m, by = ring_step_m)
-  bearings <- seq(0.0, 360.0 - sector_deg, by = sector_deg)
+  bearings <- seq(0.0, 360.0 - sector_deg, length.out = n_spokes)
   
   rows <- vector("list", length(rings) * length(bearings))
   idx <- 1L
   for (r_m in rings) {
     for (brg in bearings) {
       q <- bearing_to_quadrant(brg)
-      cand_num <- compute_rural_number(r_m, q$prefix)
+      base_num <- compute_rural_number(r_m, q$prefix)
       pt <- offset_bearing_pt(center_pt, r_m, brg)
-      full_addr <- format_address_with_floor_unit(cand_num, "", "", territory_name, city_name, zp_clean)
       
       rows[[idx]] <- data.frame(
-        CandidateID = sprintf("R%04d", idx),
+        CandidateID = sprintf("R%05d", idx),
         Mode = "RURAL_TERRITORY",
         Status = "AVAILABLE",
         City = trimws(city_name),
@@ -274,8 +279,9 @@ generate_rural_territory_grid <- function(center_pt, radius_m = 400, ring_step_m
         TierBase = q$prefix,
         DistFromOrigin_m = round(r_m, 1),
         BearingDeg = round(brg, 1),
-        CandidateNumber = cand_num,
-        CandidateAddress = full_addr,
+        BaseNumber = base_num,
+        CandidateNumber = as.character(base_num),
+        CandidateAddress = "",
         Lat = round(pt[1], 8),
         Lon = round(pt[2], 8),
         Coordinates = sprintf("%.8f, %.8f", pt[1], pt[2]),
@@ -292,11 +298,26 @@ generate_rural_territory_grid <- function(center_pt, radius_m = 400, ring_step_m
       idx <- idx + 1L
     }
   }
+  
+  out_df <- bind_rows(rows)
+  # Disambiguate multiple spokes sharing the exact same BaseNumber while keeping BaseNumber intact
+  out_df <- out_df[order(out_df$BaseNumber, out_df$BearingDeg), , drop = FALSE]
+  ray_seq <- ave(out_df$BaseNumber, out_df$BaseNumber, FUN = seq_along)
+  out_df$CandidateNumber <- ifelse(ray_seq == 1L, as.character(out_df$BaseNumber), paste0(out_df$BaseNumber, "-", ray_seq))
+  out_df$CandidateAddress <- vapply(
+    seq_len(nrow(out_df)),
+    function(i) format_address_with_floor_unit(out_df$CandidateNumber[i], "", "", out_df$StreetOrTerritory[i], out_df$City[i], zp_clean),
+    character(1)
+  )
+  out_df <- out_df[order(out_df$CandidateID), , drop = FALSE]
+  rownames(out_df) <- NULL
+  
   list(
     valid = TRUE,
-    df = bind_rows(rows),
+    df = out_df,
     center_pt = center_pt,
-    radius_m = radius_m
+    radius_m = radius_m,
+    n_spokes = n_spokes
   )
 }
 
@@ -345,7 +366,7 @@ generate_urban_street_grid <- function(s_pt, e_pt, bends = list(),
         full_addr <- format_address_with_floor_unit(cand_num, "", "", street_name, city_name, zp_clean)
         
         rows[[idx]] <- data.frame(
-          CandidateID = sprintf("U%04d", idx),
+          CandidateID = sprintf("U%05d", idx),
           Mode = "URBAN_STREET",
           Status = "AVAILABLE",
           City = trimws(city_name),
@@ -356,7 +377,8 @@ generate_urban_street_grid <- function(s_pt, e_pt, bends = list(),
           TierBase = lyr * tier_step,
           DistFromOrigin_m = round(d, 1),
           BearingDeg = round(lat_offset_m, 1),
-          CandidateNumber = cand_num,
+          BaseNumber = cand_num,
+          CandidateNumber = as.character(cand_num),
           CandidateAddress = full_addr,
           Lat = round(pt_cand[1], 8),
           Lon = round(pt_cand[2], 8),
@@ -397,7 +419,7 @@ floor_choices <- c(
 )
 
 ui <- page_navbar(
-  title = "Geo-Addressing Field Surveyor Board v2.1",
+  title = "Geo-Addressing Field Surveyor Board v2.2",
   theme = bs_theme(bootswatch = "flatly"),
   tags$head(
     tags$script(HTML("
@@ -502,15 +524,16 @@ ui <- page_navbar(
                 class = "mb-2 p-2 border rounded bg-light",
                 tags$summary(class = "fw-bold small text-primary", "Village Center & Quadrant Grid Settings (Click to Edit)"),
                 br(),
-                textInput("r_center", "Territory / Village Center (lat, lon)", value = "27.64250000, 85.38500000", width = "100%"),
+                textInput("r_center", "Territory / Village Center (lat, lon)", value = "27.80466291, 86.71046459", width = "100%"),
                 fluidRow(
-                  column(6, numericInput("r_radius_m", "Grid Radius (m)", value = 400, min = 50, max = 5000, step = 50)),
-                  column(6, numericInput("r_ring_m", "Distance Ring Step (m)", value = 50, min = 10, max = 500, step = 10))
+                  column(4, numericInput("r_radius_m", "Grid Radius (m)", value = 400, min = 50, max = 5000, step = 25)),
+                  column(4, numericInput("r_ring_m", "Ring Step (m)", value = 20, min = 5, max = 500, step = 5)),
+                  column(4, numericInput("r_spokes", "Angular Spokes", value = 36, min = 12, max = 144, step = 4))
                 ),
                 fluidRow(
-                  column(5, textInput("r_territory", "Village / Tole Name", value = "Suryabinayak Tole", width = "100%")),
-                  column(4, textInput("r_city", "Municipality", value = "Bhaktapur", width = "100%")),
-                  column(3, textInput("r_zip", "5-Digit ZIP", value = "", placeholder = "44800", width = "100%"))
+                  column(5, textInput("r_territory", "Village / Tole Name", value = "Namche Bazaar", width = "100%")),
+                  column(4, textInput("r_city", "Municipality", value = "Khumbu Pasang Lhamu", width = "100%")),
+                  column(3, textInput("r_zip", "5-Digit ZIP", value = "44800", placeholder = "44800", width = "100%"))
                 )
               )
             ),
@@ -610,7 +633,7 @@ ui <- page_navbar(
                 selected = "ALL",
                 width = "165px"
               ),
-              checkboxInput("show_map_labels", "Numbers", value = TRUE),
+              checkboxInput("show_map_labels", "Numbers", value = FALSE),
               selectInput(
                 "map_basemap",
                 label = NULL,
@@ -670,7 +693,7 @@ ui <- page_navbar(
         card(
           card_header(class = "bg-success text-white fw-bold", "Mode B: Rural Territory (4-Quadrant Village System)"),
           card_body(
-            p("For villages, hamlets, or rural settlements without formal street grids, properties are indexed radially from a single ", tags$strong("Territory / Village Center (0 m)"), ":"),
+            p("For villages, hamlets, or rural settlements without formal street grids, properties are indexed radially from a single ", tags$strong("Territory / Village Center (0 m)"), " using configurable ring spacing and angular spoke density:"),
             tags$table(
               class = "table table-sm table-bordered",
               tags$thead(
@@ -746,7 +769,7 @@ server <- function(input, output, session) {
         center_pt = parse_coord(input$r_center),
         radius_m = input$r_radius_m,
         ring_step_m = input$r_ring_m,
-        sector_deg = 30,
+        n_spokes = input$r_spokes,
         territory_name = input$r_territory,
         city_name = input$r_city,
         zip_code = normalize_zip5(input$r_zip)
@@ -783,7 +806,7 @@ server <- function(input, output, session) {
       if (nrow(pool) == 0L) {
         updateSelectInput(session, "sv_candidate_id", choices = c("No available slots" = ""), selected = "")
       } else {
-        lbls <- sprintf("%d (%s | %s) [%s]", pool$CandidateNumber, pool$LayerOrQuadrant, pool$CandidateID, pool$Status)
+        lbls <- sprintf("%s (%s | %s) [%s]", pool$CandidateNumber, pool$LayerOrQuadrant, pool$CandidateID, pool$Status)
         ch <- c("Select candidate slot..." = "", stats::setNames(pool$CandidateID, lbls))
         cur_id <- if (!is.null(input$sv_candidate_id) && input$sv_candidate_id %in% pool$CandidateID) input$sv_candidate_id else ""
         updateSelectInput(session, "sv_candidate_id", choices = ch, selected = cur_id)
@@ -804,18 +827,16 @@ server <- function(input, output, session) {
     req(nrow(df) > 0L, cid %in% df$CandidateID)
     row_c <- df[df$CandidateID == cid, , drop = FALSE]
     
-    if (!nzchar(trimws(input$sv_house_coord))) {
-      updateTextInput(session, "sv_house_coord", value = sprintf("%.8f, %.8f", row_c$Lat[1], row_c$Lon[1]))
-    }
+    updateTextInput(session, "sv_house_coord", value = sprintf("%.8f, %.8f", row_c$Lat[1], row_c$Lon[1]))
     if (nzchar(trimws(row_c$ZipCode[1])) && !nzchar(trimws(input$sv_zip_override))) {
       updateTextInput(session, "sv_zip_override", value = row_c$ZipCode[1])
     }
     if (identical(input$survey_mode, "URBAN")) {
-      lbls <- sprintf("%d (%s | %s) [%s]", df$CandidateNumber, df$LayerOrQuadrant, df$CandidateID, df$Status)
+      lbls <- sprintf("%s (%s | %s) [%s]", df$CandidateNumber, df$LayerOrQuadrant, df$CandidateID, df$Status)
       ch <- c("Select candidate slot..." = "", stats::setNames(df$CandidateID, lbls))
       updateSelectInput(session, "sv_candidate_id", choices = ch, selected = cid)
     }
-    status_text(sprintf("Selected %d (%s) from map.", row_c$CandidateNumber[1], row_c$LayerOrQuadrant[1]))
+    status_text(sprintf("Selected %s (%s) from map.", row_c$CandidateNumber[1], row_c$LayerOrQuadrant[1]))
   })
   
   # Map background click: either sets geometry anchor or places House Pin
@@ -851,10 +872,10 @@ server <- function(input, output, session) {
           best_cid <- pool$CandidateID[best_i]
           
           avail_pool <- if (isTRUE(input$sv_allow_multi)) df else df[df$Status == "AVAILABLE", , drop = FALSE]
-          lbls <- sprintf("%d (%s | %s) [%s]", avail_pool$CandidateNumber, avail_pool$LayerOrQuadrant, avail_pool$CandidateID, avail_pool$Status)
+          lbls <- sprintf("%s (%s | %s) [%s]", avail_pool$CandidateNumber, avail_pool$LayerOrQuadrant, avail_pool$CandidateID, avail_pool$Status)
           ch <- c("Select candidate slot..." = "", stats::setNames(avail_pool$CandidateID, lbls))
           updateSelectInput(session, "sv_candidate_id", choices = ch, selected = best_cid)
-          status_text(sprintf("Auto-snapped to %d (%s, %.1f m away).", pool$CandidateNumber[best_i], pool$LayerOrQuadrant[best_i], dists[best_i]))
+          status_text(sprintf("Auto-snapped to %s (%s, %.1f m away).", pool$CandidateNumber[best_i], pool$LayerOrQuadrant[best_i], dists[best_i]))
         }
       }
     } else {
@@ -901,6 +922,7 @@ server <- function(input, output, session) {
         mode = "URBAN",
         cid = r$CandidateID[1],
         num = r$CandidateNumber[1],
+        base_num = if ("BaseNumber" %in% names(r)) r$BaseNumber[1] else suppressWarnings(as.integer(r$CandidateNumber[1])),
         group_label = r$LayerOrQuadrant[1],
         quad_code = r$QuadrantCode[1],
         tier_base = r$TierBase[1],
@@ -928,15 +950,22 @@ server <- function(input, output, session) {
       
       df <- db_store()
       matched_cid <- ""
+      matched_num_lbl <- as.character(r_num)
       if (nrow(df) > 0L) {
         dists <- vapply(seq_len(nrow(df)), function(i) haversine_m(h_pt, c(df$Lat[i], df$Lon[i])), numeric(1))
-        if (min(dists) <= 15.0) matched_cid <- df$CandidateID[which.min(dists)]
+        ring_tol <- max(8.0, as.numeric(input$r_ring_m) * 0.65)
+        if (min(dists) <= ring_tol) {
+          best_idx <- which.min(dists)
+          matched_cid <- df$CandidateID[best_idx]
+          matched_num_lbl <- df$CandidateNumber[best_idx]
+        }
       }
       
       list(
         mode = "RURAL",
         cid = matched_cid,
-        num = r_num,
+        num = matched_num_lbl,
+        base_num = r_num,
         group_label = q$label,
         quad_code = q$code,
         tier_base = q$prefix,
@@ -961,7 +990,7 @@ server <- function(input, output, session) {
     tags$div(
       class = "p-2 rounded border bg-white small mb-2",
       tags$div(tags$strong("Quadrant: "), calc$group_label, " | ", tags$strong("Bearing: "), paste0(calc$bearing_or_lat, "°")),
-      tags$div(tags$strong("Distance from Center: "), paste0(calc$dist_m, " m -> "), tags$strong("Base Number: "), calc$num)
+      tags$div(tags$strong("Distance from Center: "), paste0(calc$dist_m, " m -> "), tags$strong("Base Number: "), calc$base_num)
     )
   })
   
@@ -1003,6 +1032,7 @@ server <- function(input, output, session) {
     req(!is.null(calc))
     df <- db_store()
     if (!"ZipCode" %in% names(df)) df$ZipCode <- ""
+    if (!"BaseNumber" %in% names(df)) df$BaseNumber <- suppressWarnings(as.integer(df$CandidateNumber))
     
     h_str <- fmt_coord(calc$house_pt, 8L)
     fl_val <- if (!is.null(input$sv_floor) && input$sv_floor != "0") trimws(input$sv_floor) else ""
@@ -1015,8 +1045,9 @@ server <- function(input, output, session) {
       idx <- which(df$CandidateID == calc$cid)[1]
       prev_addr <- df$AssignedAddress[idx]
       df$Status[idx] <- "ASSIGNED"
-      df$CandidateNumber[idx] <- calc$num
-      df$CandidateAddress[idx] <- format_address_with_floor_unit(calc$num, "", "", calc$place_name, calc$city_name, zp_val)
+      df$BaseNumber[idx] <- calc$base_num
+      df$CandidateNumber[idx] <- as.character(calc$num)
+      df$CandidateAddress[idx] <- format_address_with_floor_unit(calc$base_num, "", "", calc$place_name, calc$city_name, zp_val)
       if (nzchar(zp_val)) df$ZipCode[idx] <- zp_val
       df$StreetEntryCoordinates[idx] <- calc$entry_coord
       df$HouseCoordinates[idx] <- h_str
@@ -1029,7 +1060,7 @@ server <- function(input, output, session) {
       db_store(df)
       status_text(sprintf("Saved %s (Slot %s).", calc$full_addr, calc$cid))
     } else {
-      new_id <- sprintf("R%04d", nrow(df) + 1L)
+      new_id <- sprintf("R%05d", nrow(df) + 1L)
       new_row <- data.frame(
         CandidateID = new_id,
         Mode = "RURAL_TERRITORY",
@@ -1042,8 +1073,9 @@ server <- function(input, output, session) {
         TierBase = calc$tier_base,
         DistFromOrigin_m = calc$dist_m,
         BearingDeg = calc$bearing_or_lat,
-        CandidateNumber = calc$num,
-        CandidateAddress = format_address_with_floor_unit(calc$num, "", "", calc$place_name, calc$city_name, zp_val),
+        BaseNumber = calc$base_num,
+        CandidateNumber = as.character(calc$base_num),
+        CandidateAddress = format_address_with_floor_unit(calc$base_num, "", "", calc$place_name, calc$city_name, zp_val),
         Lat = round(calc$house_pt[1], 8),
         Lon = round(calc$house_pt[2], 8),
         Coordinates = h_str,
@@ -1107,6 +1139,7 @@ server <- function(input, output, session) {
     )
     req(!is.null(up_df), nrow(up_df) > 0L, "CandidateID" %in% names(up_df), "Status" %in% names(up_df))
     if (!"ZipCode" %in% names(up_df)) up_df$ZipCode <- ""
+    if (!"BaseNumber" %in% names(up_df)) up_df$BaseNumber <- suppressWarnings(as.integer(up_df$CandidateNumber))
     db_store(up_df)
     n_assgn <- sum(up_df$Status == "ASSIGNED", na.rm = TRUE)
     status_text(sprintf("Loaded %d rows from CSV (%d ASSIGNED).", nrow(up_df), n_assgn))
@@ -1142,9 +1175,10 @@ server <- function(input, output, session) {
         tags$div(tags$span(class = "text-success fw-bold", paste0(n_avail, " Available")), " / ", tags$span(class = "fw-bold", paste0(n_assgn, " Assigned")))
       )
     } else {
+      deg_step <- round(360 / obj$n_spokes, 1)
       tags$div(
         class = "p-2 rounded border bg-light small",
-        tags$div(tags$strong("Quadrants: "), "E=1000s | W=2000s | N=3000s | S=4000s | ", tags$strong("ZIP: "), zp_disp),
+        tags$div(tags$strong("Spokes: "), paste0(obj$n_spokes, " (", deg_step, "°) | "), tags$strong("Quadrants: "), "E=1000s | W=2000s | N=3000s | S=4000s | ", tags$strong("ZIP: "), zp_disp),
         tags$div(tags$span(class = "text-success fw-bold", paste0(n_avail, " Grid Slots")), " / ", tags$span(class = "fw-bold", paste0(n_assgn, " Assigned")))
       )
     }
@@ -1167,7 +1201,7 @@ server <- function(input, output, session) {
   output$survey_map <- renderLeaflet({
     leaflet() %>%
       addProviderTiles(providers$Esri.WorldImagery) %>%
-      setView(lng = 85.3226, lat = 27.7060, zoom = 17)
+      setView(lng = 86.71046459, lat = 27.80466291, zoom = 17)
   })
   
   observeEvent(input$map_basemap, {
@@ -1187,7 +1221,7 @@ server <- function(input, output, session) {
       if (!is.null(s_pt)) leafletProxy("survey_map") %>% setView(lng = s_pt[2], lat = s_pt[1], zoom = 17)
     } else {
       c_pt <- parse_coord(input$r_center)
-      if (!is.null(c_pt)) leafletProxy("survey_map") %>% setView(lng = c_pt[2], lat = c_pt[1], zoom = 16)
+      if (!is.null(c_pt)) leafletProxy("survey_map") %>% setView(lng = c_pt[2], lat = c_pt[1], zoom = 17)
     }
   }, ignoreInit = TRUE)
   
@@ -1261,18 +1295,21 @@ server <- function(input, output, session) {
         as.character(df$CandidateNumber)
       )
       
+      dot_rad <- if (nrow(df) > 600L) 3.8 else if (nrow(df) > 250L) 4.5 else 5.5
+      
       proxy <- proxy %>% addCircleMarkers(
         data = df,
         layerId = ~paste0("slot_", CandidateID),
         lng = ~Lon, lat = ~Lat,
         group = "grid_dots",
-        radius = 5.5, color = "#ffffff", weight = 1.2,
+        radius = dot_rad, color = "#ffffff", weight = 1.1,
         fillColor = pt_cols, fillOpacity = 0.92,
         label = if (isTRUE(input$show_map_labels)) lbl_txt else NULL,
         labelOptions = labelOptions(noHide = TRUE, direction = "top", textsize = "10px", style = list("font-weight" = "bold", "padding" = "1px 3px")),
         popup = ~paste0(
           "<b>", CandidateNumber, "</b> [", Status, "]<br>",
           "<b>Zone:</b> ", LayerOrQuadrant, "<br>",
+          "<b>Dist / Bearing:</b> ", DistFromOrigin_m, " m / ", BearingDeg, "°<br>",
           ifelse(nzchar(ZipCode), paste0("<b>ZIP:</b> ", ZipCode, "<br>"), ""),
           "<b>Base Address:</b> ", CandidateAddress, "<br>",
           ifelse(nzchar(AssignedAddress), paste0("<b>Assigned:</b> ", AssignedAddress, "<br>"), ""),
