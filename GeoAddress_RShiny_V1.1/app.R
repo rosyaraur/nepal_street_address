@@ -17,6 +17,7 @@
 #       Occupant/Business Name, and Survey Notes
 #     * Marks candidate slots AVAILABLE vs ASSIGNED, supports multi-floor/unit
 #       sharing on the same building, and appends directly to Updated Master Book
+#   - Client-side Blob CSV downloads for Shinylive / webR compatibility
 #
 # Required R packages (all Shinylive/webR compatible):
 #   install.packages(c("shiny", "bslib", "DT", "leaflet", "dplyr", "stringr"))
@@ -1011,7 +1012,7 @@ candidate_grid_tab <- nav_panel(
           ),
           div(class = "small text-success fw-bold mb-2", textOutput("sv_assign_status")),
           hr(class = "my-2"),
-          downloadButton("dl_candidate_grid", "Download Candidate Database CSV (with Status)", class = "btn-success w-100")
+          actionButton("btn_dl_candidate_grid", "Download Candidate Database CSV (with Status)", icon = icon("download"), class = "btn-success w-100")
         )
       ),
       card(
@@ -1186,6 +1187,21 @@ viz_tab <- nav_panel(
 ui <- page_sidebar(
   title = "Universal Reference-Anchored Geo-Addressing Engine v 1.3 - R Shiny",
   theme = bs_theme(bootswatch = "flatly"),
+  tags$head(
+    tags$script(HTML("
+      Shiny.addCustomMessageHandler('download_csv_blob', function(msg) {
+        var blob = new Blob([msg.content], { type: 'text/csv;charset=utf-8;' });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = msg.filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      });
+    "))
+  ),
   sidebar = sidebar(
     width = 330,
     h5("1. Input Data Source"),
@@ -1216,25 +1232,25 @@ ui <- page_sidebar(
     nav_panel(
       "New Batch Output",
       br(),
-      downloadButton("dl_batch", "Download New Batch Output CSV", class = "btn-primary mb-2"),
+      actionButton("btn_dl_batch", "Download New Batch Output CSV", icon = icon("download"), class = "btn-primary mb-2"),
       DTOutput("tbl_batch")
     ),
     nav_panel(
       "Updated Master Book",
       br(),
-      downloadButton("dl_updated", "Download Updated Master Book CSV", class = "btn-success mb-2"),
+      actionButton("btn_dl_updated", "Download Updated Master Book CSV", icon = icon("download"), class = "btn-success mb-2"),
       DTOutput("tbl_updated")
     ),
     nav_panel(
       "Initial Master Book",
       br(),
-      downloadButton("dl_initial", "Download Initial Master Book CSV", class = "btn-secondary mb-2"),
+      actionButton("btn_dl_initial", "Download Initial Master Book CSV", icon = icon("download"), class = "btn-secondary mb-2"),
       DTOutput("tbl_initial")
     ),
     nav_panel(
       "Normalized Street Registry",
       br(),
-      downloadButton("dl_registry", "Download Normalized Street Registry CSV", class = "btn-info mb-2"),
+      actionButton("btn_dl_registry", "Download Normalized Street Registry CSV", icon = icon("download"), class = "btn-info mb-2"),
       DTOutput("tbl_registry")
     ),
     single_workout_tab,
@@ -1373,22 +1389,35 @@ server <- function(input, output, session) {
   output$tbl_initial  <- renderDT({ datatable(drop_coords(active_datasets()$master), options = list(scrollX = TRUE, pageLength = 15)) })
   output$tbl_registry <- renderDT({ datatable(active_datasets()$registry, options = list(scrollX = TRUE, pageLength = 15)) })
   
-  output$dl_batch <- downloadHandler(
-    filename = function() "New_Addresses_Batch_Output_v1.3.csv",
-    content = function(file) write.csv(drop_coords(active_datasets()$batch), file, row.names = FALSE)
-  )
-  output$dl_updated <- downloadHandler(
-    filename = function() "Address_Master_Book_Updated_v1.3.csv",
-    content = function(file) write.csv(drop_coords(active_datasets()$updated), file, row.names = FALSE)
-  )
-  output$dl_initial <- downloadHandler(
-    filename = function() "Address_Master_Book_Initial_v1.3.csv",
-    content = function(file) write.csv(drop_coords(active_datasets()$master), file, row.names = FALSE)
-  )
-  output$dl_registry <- downloadHandler(
-    filename = function() "Street_Registry_OptionA_v1.3.csv",
-    content = function(file) write.csv(active_datasets()$registry, file, row.names = FALSE)
-  )
+  send_csv_blob <- function(df, fname) {
+    req(!is.null(df), nrow(df) > 0L)
+    tc <- textConnection("csv_lines", "w", local = TRUE)
+    write.csv(df, tc, row.names = FALSE)
+    close(tc)
+    csv_str <- paste(csv_lines, collapse = "\n")
+    session$sendCustomMessage("download_csv_blob", list(
+      filename = fname,
+      content = csv_str
+    ))
+  }
+  
+  observeEvent(input$btn_dl_batch, {
+    send_csv_blob(drop_coords(active_datasets()$batch), "New_Addresses_Batch_Output_v1.3.csv")
+  })
+  observeEvent(input$btn_dl_updated, {
+    send_csv_blob(drop_coords(active_datasets()$updated), "Address_Master_Book_Updated_v1.3.csv")
+  })
+  observeEvent(input$btn_dl_initial, {
+    send_csv_blob(drop_coords(active_datasets()$master), "Address_Master_Book_Initial_v1.3.csv")
+  })
+  observeEvent(input$btn_dl_registry, {
+    send_csv_blob(active_datasets()$registry, "Street_Registry_OptionA_v1.3.csv")
+  })
+  observeEvent(input$btn_dl_candidate_grid, {
+    st_slug <- gsub("[^A-Za-z0-9_-]+", "_", trimws(input$cg_street))
+    if (!nzchar(st_slug)) st_slug <- "street"
+    send_csv_blob(cg_store(), sprintf("Candidate_Database_%s.csv", st_slug))
+  })
   
   # --- Helper to Load a Master Row into Single Workout Inputs ---
   load_master_record_into_workout <- function(row_df, d) {
@@ -2284,17 +2313,6 @@ server <- function(input, output, session) {
     df <- cg_filtered_df()
     datatable(df, options = list(scrollX = TRUE, pageLength = 12))
   })
-  
-  output$dl_candidate_grid <- downloadHandler(
-    filename = function() {
-      st_slug <- gsub("[^A-Za-z0-9_-]+", "_", trimws(input$cg_street))
-      if (!nzchar(st_slug)) st_slug <- "street"
-      sprintf("Candidate_Database_%s.csv", st_slug)
-    },
-    content = function(file) {
-      write.csv(cg_store(), file, row.names = FALSE)
-    }
-  )
   
   # --- Visualization & Batch Map Tabs ---
   viz_filtered <- reactive({
